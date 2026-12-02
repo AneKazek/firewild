@@ -12,6 +12,7 @@ from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_front import fire_front, rank_loss
 from patch_robust import BAND_COUNT, BAND_INDEX, focal_loss, hide_groups, mark_missing_stats
+from patch_segmentation import CORE, HALO, stitch, target_windows, windows
 from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
 from patch_temporal import STEPS, network as temporal_network, sequences
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
@@ -207,6 +208,30 @@ class FireFrontContract(unittest.TestCase):
         inverted = rank_loss(torch.tensor([-10., 0., 10.]), positive, torch)
         self.assertLess(float(correct), 1e-4)
         self.assertAlmostEqual(float(inverted), 2 / 3, places=6)
+
+
+class SegmentationContract(unittest.TestCase):
+    def test_stitch_retains_pixel_coordinates_with_halo_and_partial_edges(self):
+        shape = (CORE + 9, 2 * CORE - 1)
+        raster = np.arange(np.prod(shape)).reshape(shape)
+        patches = windows(raster, -1)
+        self.assertEqual(patches.shape, (2, 2, PATCH, PATCH))
+        self.assertEqual(patches[0, 1, HALO, 0], raster[0, CORE - HALO])
+        core = patches[..., HALO:-HALO, HALO:-HALO]
+        active = np.ones((2, 2), dtype=bool)
+        np.testing.assert_array_equal(stitch(core[active], active, shape), raster)
+
+    def test_target_keeps_ignores_at_boundaries_and_pixel_labels_inside(self):
+        labels = np.zeros((CORE + 1, CORE + 1), dtype=np.uint8)
+        labels[1, 1] = labels[1, CORE] = 1
+        labels[2, 2] = 255
+        region = np.ones_like(labels, dtype=bool)
+        region[1, CORE] = False
+        target = target_windows(labels, region)
+        self.assertEqual(target[0, 0, 1, 1], 1)
+        self.assertEqual(target[0, 0, 2, 2], 255)
+        self.assertEqual(target[0, 1, 1, 0], 255)
+        self.assertEqual(target[1, 1, 1, 1], 255)
 
 
 if __name__ == "__main__":

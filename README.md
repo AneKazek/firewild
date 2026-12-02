@@ -202,3 +202,19 @@ Uji pembanding `patch_front.py --recent-reference` mempertahankan data latih 202
 Data train tambahan menaikkan jumlah positif dari 1.783 menjadi 4.274, tetapi tidak mengalahkan kontrol. Kuantil regional membantu validasi tetapi tidak terbawa ke test. Prevalensi positif berubah dari 1,83% di validasi menjadi 15,10% di test, sehingga validasi satu tahun tidak cukup untuk menjamin peningkatan lintas musim. Rekomendasi default tanpa ensemble tetap checkpoint periodik `artifacts/models/patch_paper/model.pt` untuk AP gabungan; sLSTM sedikit lebih baik untuk ranking per periode.
 
 Diagnostik terpisah pada 9.189 patch-periode yang berlabel non-api saat input dan punya label target diketahui (577 positif di target): AP periodik 0,442, sLSTM 0,449, front data tambahan 0,378, dan kuantil regional 0,411. Slice ini mengurangi pengaruh persistensi, tetapi bukan ground truth lokasi penyalaan baru.
+
+### Segmentasi U-Net dan peta per provinsi
+
+```bash
+.venv/bin/python -u patch_segmentation.py --sample 20260728
+```
+
+Model tunggal menerima petak raster 32×32, mengeluarkan skor per piksel sumber, dan merakit peta pada grid asli. Empat piksel di tiap sisi petak menyediakan konteks; hanya pusat 24×24 yang ditulis. Tiap piksel diprediksi sekali, tanpa voting atau smoothing. Piksel target `255` dan piksel di luar wilayah diabaikan saat training dan evaluasi. Train memakai semua tile dengan deteksi api dan sampel tile negatif, plus BCE berbobot untuk ketimpangan kelas piksel. Validasi/test memakai semua piksel berlabel.
+
+Epoch dan ambang F1 dipilih di validasi 2025 pada histogram skor 2.048 bin. Test 2026 dihitung per piksel, baik gabungan Kalimantan maupun per provinsi. Target adalah deteksi MODIS pada interval `[input_end, input_end + 16 hari)`, bukan luas poligon terbakar atau probabilitas terkalibrasi. AP per piksel tidak sebanding langsung dengan AP klasifikasi patch.
+
+`artifacts/reports/patch_segmentation/` berisi GeoTIFF `risk_*.tif` (skor kontinu) dan `segment_*.tif` (0/1; NoData 255) untuk setiap periode uji, `metrics.json`, serta PNG seluruh Kalimantan dan lima provinsi untuk periode `--sample`. Panel tengah menyorot **1% piksel dengan skor tertinggi di wilayah yang ditampilkan** untuk prioritas pemantauan; bukan klasifikasi atau luas terbakar. Panel kanan memakai ambang tetap dari validasi. Jalankan `patch_segmentation.py --render-only --sample YYYYMMDD` untuk menggambar tanggal lain dari GeoTIFF yang sudah dibuat. Checkpoint: `artifacts/models/patch_segmentation/model.pt`.
+
+Pada 19 periode test, U-Net mencapai AP piksel 0,0790 (baseline deteksi api sebelumnya: 0,0481). Pada ambang 0,9209 dari validasi, precision 21,13% dan recall 2,82%; mask biner terlalu konservatif untuk dipakai sebagai alarm. Untuk contoh target 13–28 Agustus 2026, mewarnai seluruh tile positif dari model patch lama akan menandai 263.028 dari 536.584 piksel; mask U-Net hanya menandai 625 piksel, sementara MODIS mendeteksi 5.595. Ini ilustrasi beda skala keluaran dan ambang, bukan pengukuran peningkatan recall. Gunakan skor kontinu untuk pemeringkatan; resolusi tidak lebih halus dari grid sumber sekitar 1 km.
+
+Dengan anggaran pemantauan 1% piksel berperingkat tertinggi se-Kalimantan tiap periode, model mencakup 5.028 dari 30.373 deteksi MODIS (16,55%) di test. Ini berbeda dari recall mask biner. Metrik provinsi memakai ambang validasi yang sama, bukan memilih ulang per provinsi.
