@@ -10,7 +10,7 @@ from rasterio.transform import from_origin
 
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
-from patch_single import patch_mean, standardized, trailing
+from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
 
@@ -109,6 +109,19 @@ class ClimateContextContract(unittest.TestCase):
         np.testing.assert_array_equal(patch_mean(r, inside[active], active), [2])
         x = np.array([[np.nan, 8, 2]], dtype=np.float32)
         np.testing.assert_array_equal(standardized(x, [1, 4, np.nan], [1, 2, 1]), [[0, 2, 0, 0, 1, 0]])
+
+    def test_quantile_encoding_ignores_missing_and_constant_intervals(self):
+        train = np.array([[0, 5, 0, 1], [2, 5, 1, 1], [6, 5, 1, 1]], dtype=np.float32)
+        knots = numerical_knots(train)
+        np.testing.assert_array_equal(knots[:, [0, -1]], [[2, 6], [5, 5]])
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check the numerical encoder")
+        boundaries = torch.tensor([[2., 2., 6.], [5., 5., 5.]])
+        x = torch.tensor([[4., 5.], [8., 5.]])
+        torch.testing.assert_close(piecewise_values(x, boundaries),
+                                   torch.tensor([[[0., 0.5], [0., 0.]], [[0., 1.], [0., 0.]]]))
 
 
 if __name__ == "__main__":

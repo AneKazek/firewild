@@ -109,6 +109,56 @@ def network(torch, context_size, with_raster):
     return Model()
 
 
+def numerical_knots(train):
+    values, known = np.split(train.reshape(-1, train.shape[-1]), 2, axis=1)
+    quantiles = (0, 0.01, 0.05, 0.15, 0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 1)
+    knots = np.zeros((values.shape[-1], len(quantiles)), dtype=np.float32)
+    for i, column in enumerate(values.T):
+        observed = column[known[:, i] != 0]
+        if observed.size:
+            knots[i] = np.quantile(observed, quantiles)
+    return knots
+
+
+def piecewise_values(values, knots):
+    left = knots[:, :-1]
+    width = knots[:, 1:] - left
+    encoded = ((values[..., None] - left) / width.clamp_min(1e-6)).clamp(0, 1)
+    return encoded * (width > 0)
+
+
+def embedded_network(torch, context_size, method, knots):
+    nn = torch.nn
+    count = context_size // 2
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if method == "ple":
+                self.register_buffer("knots", torch.as_tensor(knots))
+                self.embedding = nn.Parameter(torch.randn(count, knots.shape[-1] - 1, 4) * 0.2)
+            else:
+                self.frequency = nn.Parameter(torch.randn(count, 4) * 0.12)
+                self.embedding = nn.Parameter(torch.randn(count, 8, 4) * 0.25)
+            self.input = nn.Sequential(nn.Linear(count * 6, 96), nn.LayerNorm(96), nn.SiLU())
+            self.residual = nn.Sequential(nn.Linear(96, 128), nn.SiLU(), nn.Dropout(0.25),
+                                          nn.Linear(128, 96), nn.Dropout(0.15))
+            self.head = nn.Linear(96, 1)
+
+        def forward(self, context, raster=None):
+            values, known = context.chunk(2, dim=-1)
+            if method == "ple":
+                basis = piecewise_values(values, self.knots)
+            else:
+                phase = (2 * np.pi) * values[..., None] * self.frequency
+                basis = torch.cat((phase.cos(), phase.sin()), dim=-1)
+            encoded = torch.einsum("bfd,fde->bfe", basis, self.embedding)
+            x = self.input(torch.cat((context, (encoded * known[..., None]).flatten(1)), dim=-1))
+            return self.head(x + self.residual(x)).squeeze(1)
+
+    return Model()
+
+
 def batch_scores(model, context, x, ids, torch, device):
     values = torch.from_numpy(context[ids]).to(device)
     raster = None if x is None else model_input(torch.from_numpy(x[ids]).to(device), torch)
@@ -125,7 +175,7 @@ def predict(model, features, x, torch, device):
     return np.concatenate(predictions).reshape(features.shape[:2])
 
 
-def fit(datasets, features, with_raster, torch, device):
+def fit(datasets, features, with_raster, torch, device, *, embedding=None, knots=None):
     torch.manual_seed(917)
     rng = np.random.default_rng(917)
     _, x, y, _ = datasets["train"]
@@ -135,7 +185,8 @@ def fit(datasets, features, with_raster, torch, device):
     labels = y.ravel()
     seen = np.flatnonzero(labels >= 0)
     valid = yv >= 0
-    model = network(torch, context.shape[-1], with_raster).to(device)
+    model = (network(torch, context.shape[-1], with_raster) if embedding is None
+             else embedded_network(torch, context.shape[-1], embedding, knots)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     epochs = 24
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, eta_min=0.0001)
@@ -154,7 +205,8 @@ def fit(datasets, features, with_raster, torch, device):
         schedule.step()
         p = predict(model, features["val"], xv if with_raster else None, torch, device)
         ap = average_precision_score(yv[valid], p[valid])
-        print(f"raster={with_raster} epoch={epoch:02d} validation AP={ap:.5f}", flush=True)
+        print(f"model={embedding or ('context_cnn' if with_raster else 'context_mlp')} "
+              f"epoch={epoch:02d} validation AP={ap:.5f}", flush=True)
         if ap > best_ap:
             best_ap, best_epoch, best_p = ap, epoch, p
             weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -228,6 +280,7 @@ def fit_grid(features, y, yv, active, torch, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample", default="20260728", help="Test input start date for the example PNG")
+    parser.add_argument("--paper", action="store_true", help="Compare paper-inspired numerical encoders without ensembling")
     args = parser.parse_args()
     import torch
 
@@ -258,14 +311,26 @@ def main():
     mean = np.nanmean(train, axis=(0, 1))
     scale = np.maximum(np.nanstd(train, axis=(0, 1)), 1e-5)
     features = {"train": standardized(train, mean, scale), "val": standardized(context("val"), mean, scale)}
-    trials = {name: fit(datasets, features, use_raster, torch, device)
-              for name, use_raster in (("context_mlp", False), ("context_cnn", True))}
-    trials["grid_cnn"] = fit_grid(features, datasets["train"][2], datasets["val"][2], active, torch, device)
+    if args.paper:
+        candidates = (("context_mlp", None), ("ple", "ple"), ("periodic", "periodic"))
+        knots = numerical_knots(features["train"])
+        trials = {name: fit(datasets, features, False, torch, device, embedding=embedding, knots=knots)
+                  for name, embedding in candidates}
+    else:
+        trials = {name: fit(datasets, features, use_raster, torch, device)
+                  for name, use_raster in (("context_mlp", False), ("context_cnn", True))}
+        trials["grid_cnn"] = fit_grid(features, datasets["train"][2], datasets["val"][2], active, torch, device)
     name = max(trials, key=lambda key: trials[key][0])
     _, epoch, val_scores, state = trials[name]
     use_raster = name == "context_cnn"
     size = features["train"].shape[-1]
-    model = (grid_network(torch, size) if name == "grid_cnn" else network(torch, size, use_raster)).to(device)
+    if name in ("ple", "periodic"):
+        model = embedded_network(torch, size, name, knots)
+    elif name == "grid_cnn":
+        model = grid_network(torch, size)
+    else:
+        model = network(torch, size, use_raster)
+    model.to(device)
     model.load_state_dict(state)
     yv = datasets["val"][2]
     threshold = f1_threshold(yv, val_scores)
@@ -285,9 +350,10 @@ def main():
                   test=metrics(test_y, test_scores, baseline, threshold))
     result["val"]["mean_window_ap_positive_windows"] = macro_ap(yv, val_scores)
     result["test"]["mean_window_ap_positive_windows"] = macro_ap(test_y, test_scores)
-    folder = export_maps(REPORTS, grid, active, group, test_y, test_scores, threshold, args.sample, name=NAME)
+    output_name = "patch_paper" if args.paper else NAME
+    folder = export_maps(REPORTS, grid, active, group, test_y, test_scores, threshold, args.sample, name=output_name)
     (folder / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
-    models = Path("artifacts/models") / NAME
+    models = Path("artifacts/models") / output_name
     models.mkdir(parents=True, exist_ok=True)
     torch.save(dict(state=state, architecture=name, context_size=size, threshold=threshold,
                     mean=torch.from_numpy(mean), scale=torch.from_numpy(scale)), models / "model.pt")

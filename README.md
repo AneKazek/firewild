@@ -119,3 +119,19 @@ Eksperimen tanpa ensemble: bandingkan MLP konteks, CNN yang membaca piksel intra
 Arsitektur, checkpoint, dan ambang dipilih pada validasi 2025. Metrik dan peta test 2026 di `artifacts/reports/patch_single/`; checkpoint tunggal di `artifacts/models/patch_single/model.pt`.
 
 MLP konteks terpilih pada epoch 9 (AP validasi 0,333), di atas CNN intra-patch (0,330) dan CNN grid (0,305). Pada test historis 2026, AP naik dari 0,743 (CNN awal) ke 0,760 dan AP rata-rata per periode dari 0,485 ke 0,518. Pada ambang 0,493, F1 = 0,699, recall = 73,90%, precision = 66,30%. Model tunggal belum melampaui ensemble lama (AP 0,787; F1 0,721). Skor tidak dikalibrasi sebagai probabilitas dan belum diuji pada holdout waktu yang baru.
+
+### Eksperimen arXiv: embedding fitur numerik
+
+```bash
+.venv/bin/python -u patch_single.py --paper
+```
+
+Mengadaptasi [On Embeddings for Numerical Features in Tabular Deep Learning](https://arxiv.org/abs/2203.05556) dan blok residual dari [Revisiting Deep Learning Models for Tabular Data](https://arxiv.org/abs/2106.11959). Dua kandidat: encoding *piecewise linear* dengan batas kuantil yang dipadatkan di ekor distribusi, dan basis sinus/kosinus yang frekuensinya dipelajari. MLP konteks sebelumnya dilatih ulang sebagai kontrol dengan fitur dan split yang sama. Kuantil dipelajari hanya dari train, tanpa NoData. Setiap kandidat memakai satu network; hanya pemenang AP validasi yang diekspor. Metrik/peta di `artifacts/reports/patch_paper/`, checkpoint tunggal di `artifacts/models/patch_paper/model.pt`.
+
+| Model tunggal | AP validasi 2025 | AP test 2026 | F1 test | Precision test | Recall test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MLP konteks | 0,333 | 0,760 | 0,699 | 66,30% | 73,90% |
+| Residual + PLE | 0,338 | — | — | — | — |
+| Residual + embedding periodik | 0,344 | 0,777 | 0,709 | 71,20% | 70,66% |
+
+Pemenang epoch 5, ambang validasi 0,601. Dibanding MLP konteks, model periodik menghasilkan 155 positif palsu lebih sedikit dan melewatkan 56 patch positif tambahan pada ambang masing-masing. AP rata-rata per periode dengan kebakaran naik dari 0,518 ke 0,545; AP gabungan masih di bawah ensemble lama (0,787). Perbandingan membandingkan paket arsitektur, bukan ablation yang memisahkan efek encoding dari blok residual. Test 2026 tetap evaluasi historis dan skor belum dikalibrasi.
