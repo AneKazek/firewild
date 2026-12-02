@@ -34,6 +34,20 @@ def sequences(periods, starts, mean, scale):
     return standardized(history, mean, scale)
 
 
+def scalar_recurrence(x, x_gates, h_gates, torch):
+    h, memory, normalizer, stabilizer = (x.new_zeros((len(x), x.shape[-1])) for _ in range(4))
+    for proposed in x_gates(x).unbind(dim=1):
+        z, log_in, forget, out = (proposed + h_gates(h)).chunk(4, dim=-1)
+        log_forget = torch.nn.functional.logsigmoid(forget) + stabilizer
+        stabilizer = torch.maximum(log_forget, log_in)
+        f = (log_forget - stabilizer).exp()
+        i = (log_in - stabilizer).exp()
+        memory = f * memory + i * z.tanh()
+        normalizer = f * normalizer + i
+        h = out.sigmoid() * memory / normalizer.clamp_min(1e-6)
+    return h
+
+
 def network(torch, context_size, sequence_size, kind):
     nn = torch.nn
     context = embedded_network(torch, context_size, "periodic", None)
@@ -63,16 +77,7 @@ def network(torch, context_size, sequence_size, kind):
         def forward(self, values, sequence):
             x = self.input(sequence)
             if kind == "slstm":
-                h, memory, normalizer, stabilizer = (x.new_zeros((len(x), width)) for _ in range(4))
-                for proposed in self.x_gates(x).unbind(dim=1):
-                    z, log_in, forget, out = (proposed + self.h_gates(h)).chunk(4, dim=-1)
-                    log_forget = torch.nn.functional.logsigmoid(forget) + stabilizer
-                    stabilizer = torch.maximum(log_forget, log_in)
-                    f = (log_forget - stabilizer).exp()
-                    i = (log_in - stabilizer).exp()
-                    memory = f * memory + i * z.tanh()
-                    normalizer = f * normalizer + i
-                    h = out.sigmoid() * memory / normalizer.clamp_min(1e-6)
+                h = scalar_recurrence(x, self.x_gates, self.h_gates, torch)
             elif kind == "tsmixer":
                 x = x + self.time(x.transpose(1, 2)).transpose(1, 2)
                 h = (x + self.channels(x))[:, -1]

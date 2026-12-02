@@ -218,3 +218,24 @@ Epoch dan ambang F1 dipilih di validasi 2025 pada histogram skor 2.048 bin. Test
 Pada 19 periode test, U-Net mencapai AP piksel 0,0790 (baseline deteksi api sebelumnya: 0,0481). Pada ambang 0,9209 dari validasi, precision 21,13% dan recall 2,82%; mask biner terlalu konservatif untuk dipakai sebagai alarm. Untuk contoh target 13–28 Agustus 2026, mewarnai seluruh tile positif dari model patch lama akan menandai 263.028 dari 536.584 piksel; mask U-Net hanya menandai 625 piksel, sementara MODIS mendeteksi 5.595. Ini ilustrasi beda skala keluaran dan ambang, bukan pengukuran peningkatan recall. Gunakan skor kontinu untuk pemeringkatan; resolusi tidak lebih halus dari grid sumber sekitar 1 km.
 
 Dengan anggaran pemantauan 1% piksel berperingkat tertinggi se-Kalimantan tiap periode, model mencakup 5.028 dari 30.373 deteksi MODIS (16,55%) di test. Ini berbeda dari recall mask biner. Metrik provinsi memakai ambang validasi yang sama, bukan memilih ulang per provinsi.
+
+### Prioritas pemantauan dua skala: 16×16 vs 32×32
+
+```bash
+.venv/bin/python -u patch_hierarchy.py --sample 20260728
+```
+
+Satu jaringan menghasilkan skor **patch** dan skor **piksel** untuk `[input_end, input_end + 16 hari)`. Encoder CNN dan embedding statistik patch dipakai bersama; kandidat temporal menambahkan sLSTM dengan delapan slot masukan historis, tanpa mengisi celah dari masa depan. Head patch belajar label “minimal satu deteksi MODIS”; head piksel memakai mask asli dan loss pemeringkatan di dalam patch positif. Kelas langka dibobot dari train; label 255 tidak dianggap negatif.
+
+Empat kandidat (16/32 piksel × dengan/tanpa sLSTM) dipilih hanya di validasi 2025. Tujuan pemilihan adalah jumlah deteksi yang tercakup pada anggaran **32.768 piksel luas patch nominal** (128 patch 16×16 atau 32 patch 32×32) dan **2.048 piksel untuk inspeksi** per periode. Ukuran anggaran kedua sama untuk semua kandidat. Test historis 2026 hanya menghitung model terpilih dan membandingkan U-Net lama dengan dua aturan: anggaran yang sama di kedua tingkat (ranking patch = maksimum skor piksel), atau langsung memilih piksel tanpa membatasi sebaran patch.
+
+`artifacts/reports/patch_hierarchy/` berisi GeoTIFF skor patch, skor piksel dan mask prioritas, `metrics.json` (termasuk kontribusi lima provinsi), serta peta contoh. Peta menampilkan kotak terpilih sebagai garis tipis dan hanya menyorot piksel yang masuk anggaran; sorotan tidak berarti area terbakar. Checkpoint tunggal ada di `artifacts/models/patch_hierarchy/model.pt`.
+
+| Kandidat | Epoch terpilih | Deteksi tercakup di validasi |
+| --- | ---: | ---: |
+| 16×16, spasial | 6 | 344 / 822 (41,85%) |
+| 16×16, sLSTM | 10 | 349 / 822 (42,46%) |
+| 32×32, spasial | 5 | 361 / 822 (43,92%) |
+| 32×32, sLSTM | 5 | 376 / 822 (45,74%) |
+
+Pemenang 32×32 + sLSTM mencakup **2.611/30.373 (8,60%)** deteksi pada test dengan 2.048 piksel per periode. U-Net lama mencakup 2.533 (8,34%) pada batas dua tingkat yang sama, atau 2.566 (8,45%) tanpa batas patch. Kenaikan ini khusus anggaran tersebut: AP piksel turun dari 0,0790 ke 0,0626 dan AP patch 32×32 dari 0,7774 (residual periodik lama) ke 0,6634. Anggaran nasional juga tidak menjamin pemerataan: pada test, Kalimantan Utara tidak punya deteksi tercakup (0/229). Belum ada evaluasi pada tahun baru; peta dipakai untuk urutan prioritas, bukan alarm atau estimasi luas kebakaran.

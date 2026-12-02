@@ -11,6 +11,7 @@ from rasterio.transform import from_origin
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_front import fire_front, rank_loss
+from patch_hierarchy import shortlist, stitch as stitch_hierarchy, tile_grid
 from patch_robust import BAND_COUNT, BAND_INDEX, focal_loss, hide_groups, mark_missing_stats
 from patch_segmentation import CORE, HALO, stitch, target_windows, windows
 from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
@@ -232,6 +233,24 @@ class SegmentationContract(unittest.TestCase):
         self.assertEqual(target[0, 0, 2, 2], 255)
         self.assertEqual(target[0, 1, 1, 0], 255)
         self.assertEqual(target[1, 1, 1, 1], 255)
+
+
+class HierarchyContract(unittest.TestCase):
+    def test_budget_respects_patch_priority_and_excludes_outside_pixels(self):
+        patch = np.array([0.8, 0.9, 0.2])
+        pixel = np.array([[[1., 1.], [1., 1.]], [[0.8, 0.7], [0.7, 0.99]], [[1., 1.], [1., 1.]]])
+        inside = np.ones(pixel.shape, dtype=bool)
+        inside[1, 1, 1] = False
+        chosen, mask = shortlist(patch, pixel, inside, area_budget=4, pixel_budget=2)
+        np.testing.assert_array_equal(chosen, [1])
+        np.testing.assert_array_equal(np.argwhere(mask), [[1, 0, 0], [1, 0, 1]])
+
+    def test_16_and_32_grid_round_trip_with_partial_tiles(self):
+        raster = np.arange(41 * 53, dtype=np.float32).reshape(41, 53)
+        for size in (16, 32):
+            tiled = tile_grid(raster, size)
+            active = np.ones(tiled.shape[:2], dtype=bool)
+            np.testing.assert_array_equal(stitch_hierarchy(tiled[active], active, raster.shape), raster)
 
 
 if __name__ == "__main__":
