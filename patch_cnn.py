@@ -107,7 +107,7 @@ def score(model, x, torch, device, batch):
     return np.concatenate(scores).reshape(x.shape[:2])
 
 
-def train(datasets, epochs, batch, models, torch):
+def fit_cnn(datasets, epochs, batch, torch, *, architecture=None):
     nn = torch.nn
 
     torch.manual_seed(917)
@@ -122,20 +122,24 @@ def train(datasets, epochs, batch, models, torch):
     valid = yv >= 0
     if set(np.unique(yy[train_ids])) != {0, 1} or set(np.unique(yv[valid])) != {0, 1}:
         raise ValueError("Both train and validation need observed positive and negative patches")
-    model = make_model(nn).to(device)
+    model = (make_model(nn) if architecture is None else architecture(nn, torch)).to(device)
     weight = np.sqrt((yy == 0).sum() / (yy == 1).sum())
     objective = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(weight, device=device, dtype=torch.float32))
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     rng = np.random.default_rng(917)
     best_ap, best_epoch = -1, 0
-    models.mkdir(parents=True, exist_ok=True)
-    path = models / "patch_cnn.pt"
+    best_weights = None
     for epoch in range(1, epochs + 1):
         model.train()
         order = rng.permutation(train_ids)
         for start in range(0, len(order), batch):
             ids = order[start:start + batch]
-            inputs = model_input(torch.from_numpy(xx[ids]).to(device), torch)
+            sample = torch.from_numpy(xx[ids]).to(device)
+            if architecture is not None:
+                axis = (-1, -2)[rng.integers(2)]
+                if rng.random() < 0.5:
+                    sample = sample.flip((axis,))
+            inputs = model_input(sample, torch)
             target = torch.from_numpy(yy[ids]).to(device=device, dtype=torch.float32)
             optimizer.zero_grad(set_to_none=True)
             objective(model(inputs), target).backward()
@@ -144,8 +148,15 @@ def train(datasets, epochs, batch, models, torch):
         print(f"epoch {epoch:02d}  val AP={ap:.5f}", flush=True)
         if ap > best_ap:
             best_ap, best_epoch = ap, epoch
-            torch.save(model.state_dict(), path)
-    model.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+            best_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    model.load_state_dict(best_weights)
+    return model, best_epoch, device
+
+
+def train(datasets, epochs, batch, models, torch):
+    model, best_epoch, device = fit_cnn(datasets, epochs, batch, torch)
+    models.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), models / "patch_cnn.pt")
     return {split: score(model, datasets[split][1], torch, device, batch)
             for split in ("val", "test")}, best_epoch
 
@@ -164,13 +175,13 @@ def metrics(y, scores, baseline, threshold):
                 tp=tp, fp=fp, fn=fn, tn=int(y.size) - tp - fp - fn)
 
 
-def export_maps(reports, grid, active, group, truth, risks, threshold, sample):
+def export_maps(reports, grid, active, group, truth, risks, threshold, sample, *, name="patch_cnn"):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import BoundaryNorm, ListedColormap
     from matplotlib.patches import Patch
 
-    folder = reports / "patch_cnn"
+    folder = reports / name
     folder.mkdir(parents=True, exist_ok=True)
     transform = grid.transform * Affine.scale(PATCH)
     for i, row in enumerate(group.itertuples(index=False)):
@@ -184,7 +195,7 @@ def export_maps(reports, grid, active, group, truth, risks, threshold, sample):
                            width=active.shape[1], count=1, crs=grid.crs, transform=transform,
                            dtype="float32", nodata=-9999) as dst:
             dst.write(scores, 1)
-            dst.set_band_description(1, "cnn_patch_risk_score")
+            dst.set_band_description(1, "patch_risk_score")
             dst.update_tags(**tags)
         if row.date != sample and i != len(group) - 1:
             continue
@@ -198,7 +209,7 @@ def export_maps(reports, grid, active, group, truth, risks, threshold, sample):
         colors = ["#3c885d", "#f68d46", "#458ad4", "#ca2725"]
         axes[2].imshow(np.ma.masked_less(classes, 0), cmap=ListedColormap(colors),
                        norm=BoundaryNorm(np.arange(5) - 0.5, 4))
-        for ax, title in zip(axes, ("Ground truth", "CNN patch risk score", "Prediction vs ground truth"), strict=True):
+        for ax, title in zip(axes, ("Ground truth", "Patch risk score", "Prediction vs ground truth"), strict=True):
             ax.set_title(title)
             ax.set_facecolor("#e4edf0")
             ax.set_xticks([])
@@ -213,6 +224,13 @@ def export_maps(reports, grid, active, group, truth, risks, threshold, sample):
         fig.savefig(folder / f"map_{date}.png", dpi=150)
         plt.close(fig)
     return folder
+
+
+def f1_threshold(y, scores):
+    known = y >= 0
+    p, r, thresholds = precision_recall_curve(y[known], scores[known])
+    f1 = 2 * p[:-1] * r[:-1] / (p[:-1] + r[:-1]).clip(min=1e-8)
+    return float(thresholds[f1.argmax()])
 
 
 def main():
@@ -238,9 +256,7 @@ def main():
     datasets = prepare(raw, rows, grid, region, inside[active], active)
     risks, epoch = train(datasets, args.epochs, args.batch_size, Path("artifacts/models"), torch)
     y = datasets["val"][2]
-    p, r, thresholds = precision_recall_curve(y[y >= 0], risks["val"][y >= 0])
-    f1 = 2 * p[:-1] * r[:-1] / (p[:-1] + r[:-1]).clip(min=1e-8)
-    threshold = float(thresholds[f1.argmax()])
+    threshold = f1_threshold(y, risks["val"])
     summary = dict(patch_size=PATCH, channels=CHANNELS, best_epoch=epoch, validation_f1_threshold=threshold)
     for split in ("val", "test"):
         _, _, y, baseline = datasets[split]

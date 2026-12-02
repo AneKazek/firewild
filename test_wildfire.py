@@ -9,6 +9,7 @@ import rasterio
 from rasterio.transform import from_origin
 
 from patch_cnn import PATCH, encode, patch_labels, tiles
+from patch_experiment import blend, macro_ap, spatial_context
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
 
@@ -77,6 +78,20 @@ class PatchContract(unittest.TestCase):
     def test_input_nodata_is_distinct_from_valid_values_and_clipping(self):
         np.testing.assert_array_equal(encode(np.array([np.nan, -1, 0, 0.5, 1, 2]), 0, 1),
                                       [0, 1, 1, 128, 255, 255])
+
+
+class PatchExperimentContract(unittest.TestCase):
+    def test_neighbor_summary_ignores_padding_and_does_not_wrap(self):
+        active = np.array([[True, True, False, False, True]])
+        mean, peak = spatial_context(np.array([0.2, 0.6, 1.0]), active)
+        np.testing.assert_allclose(mean, [0.4, 0.4, 1.0])
+        np.testing.assert_allclose(peak, [0.6, 0.6, 1.0])
+
+    def test_blend_uses_log_odds_and_macro_ap_excludes_unknowns(self):
+        scores = blend({"a": np.array([0.1, 0.5]), "b": np.array([0.9, 0.5])}, {"a": 0.5, "b": 0.5})
+        np.testing.assert_allclose(scores, [0.5, 0.5])
+        truth = [[-1, 1, 0], [0, 1, 0], [0, 0, -1]]
+        self.assertAlmostEqual(macro_ap(np.array(truth), np.array([[1, 0.9, 0.2], [0.8, 0.7, 0.3], [0, 0, 1]])), 0.75)
 
 
 if __name__ == "__main__":

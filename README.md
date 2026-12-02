@@ -85,3 +85,25 @@ Run 12 epoch di RTX 3050, checkpoint terbaik epoch 6, ambang validasi 0,544.
 | Test 2026 | 11.440 | 0,743 | 0,573 | 0,694 |
 
 Prevalensi patch positif berbeda antara validasi (1,83%) dan test (15,10%). AP ini hanya untuk label patch dan tidak sebanding langsung dengan tabel LightGBM per piksel di atas.
+
+### Iterasi model patch
+
+```bash
+.venv/bin/python -u patch_experiment.py
+```
+
+Ukuran patch, label, horizon, dan split tahun tidak berubah. Eksperimen membandingkan CNN awal, CNN residual multiskala (mean/max pooling pada peta fitur 16×16, 8×8, dan 4×4), LightGBM berbasis statistik patch, serta tiga blend berbobot tetap pada skala logit. Booster memakai statistik raster, komposisi tutupan lahan, koordinat grid, aktivitas api pada patch tetangga 3×3 selama periode input, dan frekuensi historis 2015–2020. Semua kandidat dipilih berdasarkan AP gabungan patch-periode di validasi 2025; ambang F1 juga hanya dari validasi. Hanya kandidat terpilih yang dinilai ulang pada test historis 2026, yang sudah dipakai untuk melaporkan hasil CNN awal.
+
+Metrik dan GeoTIFF kandidat terpilih disimpan terpisah di `artifacts/reports/patch_experiment/`; bobot, komponen terpilih, dan ambang di `artifacts/models/patch_experiment/`. `mean_window_ap_positive_windows` merata-ratakan AP antarperiode dengan minimal satu patch positif.
+
+Pemenang: blend 25% CNN awal, 25% CNN multiskala, dan 50% booster (AP validasi 0,353; booster saja 0,345). Ambang 0,223 dipilih di validasi. Hasil pada 11.440 patch test berlabel:
+
+| Metrik | CNN awal | Blend |
+| --- | ---: | ---: |
+| Average precision | 0,743 | 0,787 |
+| AP rata-rata per periode berlabel positif | 0,485 | 0,545 |
+| F1 | 0,694 | 0,721 |
+| Recall | 69,85% | 82,29% |
+| Precision | 68,97% | 64,23% |
+
+Blend melewatkan 215 patch positif lebih sedikit, dengan tambahan 249 positif palsu. Skor belum dikalibrasi sebagai probabilitas; test 2026 adalah evaluasi retrospektif, bukan holdout baru.
