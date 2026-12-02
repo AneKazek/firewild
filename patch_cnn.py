@@ -45,17 +45,17 @@ def encode(values, low, high):
     return result
 
 
-def prepare(raw, rows, grid, region, inside, active):
+def prepare(raw, rows, grid, region, inside, active, *, start=REFERENCE_END):
     path = PROCESSED / "reference.npz"
-    if path.is_file():
+    if start == REFERENCE_END and path.is_file():
         with np.load(path) as saved:
             reference = dict(saved)
     else:
-        reference = fit_reference(raw, grid, rows, region)
+        reference = fit_reference(raw, grid, rows[rows.target_end <= start], region)
     previous = period_index(rows)
     tile_area = inside.sum(axis=(-2, -1))
     region_channel = inside * np.uint8(255)
-    eligible = rows.loc[rows.input_start >= REFERENCE_END]
+    eligible = rows.loc[rows.input_start >= start]
     datasets = {}
     for split, group in eligible.groupby("split", sort=False):
         x = np.empty((len(group), active.sum(), len(CHANNELS), PATCH, PATCH), dtype=np.uint8)
@@ -64,6 +64,10 @@ def prepare(raw, rows, grid, region, inside, active):
         scratch = np.zeros(grid.shape, dtype=np.uint8)
         for i, row in enumerate(group.itertuples(index=False)):
             data = make_features(raw, grid, row, previous, region, reference)
+            if row.input_start < REFERENCE_END:
+                # Historical MOD16A2GF may use retrospective gap-filling.
+                for name in ("et", "pet", "evaporative_stress", "water_balance"):
+                    data[name].fill(np.nan)
             for c, (name, (low, high)) in enumerate(RANGES.items()):
                 scratch[region] = encode(data[name], low, high)
                 x[i, :, c] = tiles(scratch)[active]

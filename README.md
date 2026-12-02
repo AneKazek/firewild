@@ -179,3 +179,26 @@ Arsitektur dan checkpoint dipilih dengan AP validasi 2025, ambang dengan F1 vali
 | Dense lag | 0,3376 | — | — | — |
 
 Metrik test kontrol berasal dari eksperimen `--paper` sebelumnya. sLSTM terpilih pada epoch 6; ambang validasi 0,653 menghasilkan 22 TP tambahan dan 44 FP tambahan terhadap kontrol. Kenaikan kecil pada ranking per periode tidak diikuti kenaikan AP gabungan. Pertahankan kontrol periodik untuk AP gabungan; hasil belum diuji di luar test historis 2026.
+
+### Model tunggal: kedekatan api, kekeringan, dan data 2018–2024
+
+```bash
+.venv/bin/python -u patch_front.py
+```
+
+Satu jaringan residual periodik menerima fitur lama serta jarak ke patch dengan deteksi api, densitas api pada tiga radius (dinormalisasi terhadap cakupan observasi), empat slot fitur front api hingga cutoff, dan proporsi piksel dengan kondisi vegetasi, suhu, stres ET/PET, atau neraca air yang buruk. Tidak ada pengisian celah waktu dari masa depan. Semua kandidat memakai referensi 2015–2017 untuk klimatologi dan frekuensi api; ET/PET MOD16A2GF dan turunannya ditandai hilang sebelum 2021 untuk menghindari gap-filling retrospektif.
+
+Bandingkan empat resep: train 2021–2024, train 2018–2024, train tambahan dengan [Smooth-AP](https://arxiv.org/abs/2007.12163) sebagai loss pendamping BCE, dan train tambahan dengan bobot 0,45 untuk sampel sebelum 2021. Standardisasi memakai periode train saja. Pilih satu resep dan checkpoint dengan AP validasi 2025; pilih ambang dengan F1 validasi. Peta, metrik, dan checkpoint disimpan di `artifacts/reports/patch_front/` dan `artifacts/models/patch_front/`.
+
+Uji pembanding `patch_front.py --recent-reference` mempertahankan data latih 2021–2024 dan klimatologi 2015–2020. Kandidatnya: kontrol periodik BCE, Smooth-AP dengan fitur kontrol, Smooth-AP dengan fitur front api, dan Smooth-AP dengan kuantil regional p10/p50/p90 dari kondisi yang diamati pada cutoff. Artefak pembanding di `artifacts/reports/patch_front_recent/` dan `artifacts/models/patch_front_recent/`.
+
+| Model tunggal | AP validasi 2025 | AP test 2026 | AP per periode positif | F1 test |
+| --- | ---: | ---: | ---: | ---: |
+| Residual periodik lama | 0,344 | **0,777** | 0,545 | **0,709** |
+| sLSTM lama | 0,350 | 0,775 | **0,550** | 0,708 |
+| 2018–2024 + front api + Smooth-AP | 0,323 | 0,748 | 0,549 | 0,681 |
+| 2021–2024 + kuantil regional + Smooth-AP | **0,364** | 0,751 | 0,546 | 0,685 |
+
+Data train tambahan menaikkan jumlah positif dari 1.783 menjadi 4.274, tetapi tidak mengalahkan kontrol. Kuantil regional membantu validasi tetapi tidak terbawa ke test. Prevalensi positif berubah dari 1,83% di validasi menjadi 15,10% di test, sehingga validasi satu tahun tidak cukup untuk menjamin peningkatan lintas musim. Rekomendasi default tanpa ensemble tetap checkpoint periodik `artifacts/models/patch_paper/model.pt` untuk AP gabungan; sLSTM sedikit lebih baik untuk ranking per periode.
+
+Diagnostik terpisah pada 9.189 patch-periode yang berlabel non-api saat input dan punya label target diketahui (577 positif di target): AP periodik 0,442, sLSTM 0,449, front data tambahan 0,378, dan kuantil regional 0,411. Slice ini mengurangi pengaruh persistensi, tetapi bukan ground truth lokasi penyalaan baru.

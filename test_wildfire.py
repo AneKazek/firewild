@@ -10,6 +10,7 @@ from rasterio.transform import from_origin
 
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
+from patch_front import fire_front, rank_loss
 from patch_robust import BAND_COUNT, BAND_INDEX, focal_loss, hide_groups, mark_missing_stats
 from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
 from patch_temporal import STEPS, network as temporal_network, sequences
@@ -185,6 +186,27 @@ class TemporalContract(unittest.TestCase):
         self.assertTrue(torch.isfinite(scores).all())
         scores.sum().backward()
         self.assertTrue(torch.isfinite(sequence.grad).all())
+
+
+class FireFrontContract(unittest.TestCase):
+    def test_front_distance_distinguishes_no_detection_from_no_observation(self):
+        active = np.array([[True, True, False, True]])
+        area = np.full(3, 100, dtype=np.float32)
+        counts = np.array([3, 0, 0], dtype=np.float32)
+        np.testing.assert_allclose(fire_front(counts / area, area, area, active)[:, 2], np.log1p([0, 1, 3]))
+        self.assertTrue(np.isfinite(fire_front(np.zeros(3), area, area, active)).all())
+        self.assertTrue(np.isnan(fire_front(np.zeros(3), np.zeros(3), area, active)).all())
+
+    def test_smooth_ap_prefers_positive_above_negatives(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check the ranking objective")
+        positive = torch.tensor([True, False, False])
+        correct = rank_loss(torch.tensor([10., 0., -10.]), positive, torch)
+        inverted = rank_loss(torch.tensor([-10., 0., 10.]), positive, torch)
+        self.assertLess(float(correct), 1e-4)
+        self.assertAlmostEqual(float(inverted), 2 / 3, places=6)
 
 
 if __name__ == "__main__":

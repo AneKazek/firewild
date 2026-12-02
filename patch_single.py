@@ -29,14 +29,14 @@ def patch_mean(values, inside, active):
     return np.divide(total, count, out=np.full_like(total, np.nan), where=count >= inside.sum(axis=(-2, -1)) / 2)
 
 
-def climate(raw, grid, rows, inside, active):
+def climate(raw, grid, rows, inside, active, *, reference_end=REFERENCE_END):
     weather = {}
     historical = [[] for _ in range(23)]
     for row in rows.itertuples(index=False):
         current = np.stack([patch_mean(grid.read(raw / getattr(row, name), 1)[0], inside, active)
                             for name in ("chirps", "soil_moisture")])
         weather[row.input_start] = current
-        if row.input_end <= REFERENCE_END:
+        if row.input_end <= reference_end:
             historical[slot(row.input_start)].append(current)
     normal = {}
     for s in range(23):
@@ -329,9 +329,9 @@ def robustness_trials(datasets, features, zero, torch, device):
     return trials, candidate_metrics
 
 
-def context_builder(raw, rows, grid, inside, active, datasets, *, fix_missing=False):
-    history = historical_rates(raw, grid, rows, inside, active)
-    weather, normal = climate(raw, grid, rows, inside, active)
+def context_builder(raw, rows, grid, inside, active, datasets, *, fix_missing=False, reference_end=REFERENCE_END):
+    history = historical_rates(raw, grid, rows[rows.target_end <= reference_end], inside, active)
+    weather, normal = climate(raw, grid, rows, inside, active, reference_end=reference_end)
     fire_periods = set(zip(rows.target_start, rows.target_end, strict=True))
     fires = {row.input_start: fraction if (row.input_start, row.input_end) in fire_periods
              else np.full_like(fraction, np.nan)
