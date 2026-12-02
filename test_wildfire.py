@@ -12,6 +12,7 @@ from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_robust import BAND_COUNT, BAND_INDEX, focal_loss, hide_groups, mark_missing_stats
 from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
+from patch_temporal import STEPS, network as temporal_network, sequences
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
 
@@ -157,6 +158,33 @@ class RobustnessContract(unittest.TestCase):
         focal_loss(logits, target, weight, torch, gamma=2).backward()
         self.assertLess(abs(logits.grad[0]), 0.001)
         self.assertLess(logits.grad[1], -1)
+
+
+class TemporalContract(unittest.TestCase):
+    def test_sequences_preserve_gaps_and_exclude_future(self):
+        start = pd.Timestamp("2025-08-17")
+        lag = pd.Timedelta(days=16)
+        periods = {start - 2 * lag: np.array([[3.0]], dtype=np.float32),
+                   start: np.array([[5.0]], dtype=np.float32),
+                   start + lag: np.array([[99.0]], dtype=np.float32)}
+        encoded = sequences(periods, [start], [0], [1])
+        self.assertEqual(encoded.shape, (1, 1, STEPS, 2))
+        np.testing.assert_array_equal(encoded[0, 0, -3:], [[3, 1], [0, 0], [5, 1]])
+        self.assertFalse(encoded[0, 0, :-3].any())
+
+    def test_scalar_recurrence_keeps_large_gates_finite(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check recurrence")
+        model = temporal_network(torch, 4, 2, "slstm")
+        with torch.no_grad():
+            model.x_gates.bias.fill_(500)
+        sequence = torch.zeros((2, STEPS, 2), requires_grad=True)
+        scores = model(torch.zeros((2, 4)), sequence)
+        self.assertTrue(torch.isfinite(scores).all())
+        scores.sum().backward()
+        self.assertTrue(torch.isfinite(sequence.grad).all())
 
 
 if __name__ == "__main__":

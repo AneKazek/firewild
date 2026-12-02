@@ -156,3 +156,26 @@ Terpilih **BCE berbobot + remasking**, epoch 5, ambang validasi 0,624. Skor sele
 | Outage simulasi pada slice low coverage | 0,747 | 0,760 |
 
 Remasking menstabilkan AP saat outage simulasi, tetapi bukan pengganti model periodik sebelumnya untuk input natural (AP 0,777 dan F1 0,709, vs 0,760 dan 0,680). Train memiliki 1.783 patch positif dan 46.915 negatif; validation/test tidak di-resample. Outage bukan observasi lapangan dan hasil belum diuji pada holdout baru.
+
+### Model temporal: sLSTM, TSMixer, dan dense lag
+
+```bash
+.venv/bin/python -u patch_temporal.py
+```
+
+Tiga encoder ringkas dibandingkan dengan kontrol residual periodik tanpa riwayat sekuensial eksplisit. Encoder membaca delapan slot 16 hari hingga cutoff (maksimum 128 hari), termasuk ringkasan cuaca, vegetasi, stres ET/PET, dan deteksi api yang sudah tersedia. Slot kosong tetap pada posisi waktunya dan diberi penanda NoData. Normalisasi hanya dari train. Setiap model temporal menggabungkan satu representasi sekuens dengan konteks patch dalam satu jaringan dan satu head, bukan ensemble. Loss tetap BCE berbobot; label tidak diketahui tidak dilatih.
+
+- [xLSTM](https://arxiv.org/abs/2405.04517) / [xLSTMTime](https://arxiv.org/abs/2407.10240): adaptasi satu sel sLSTM dengan gerbang eksponensial dan normalisasi memori, bukan implementasi xLSTM penuh.
+- [TSMixer](https://arxiv.org/abs/2303.06053): satu blok ringan yang mencampur langkah waktu dan kanal secara terpisah.
+- [JustDense (2025)](https://arxiv.org/abs/2508.09153): ablasi sederhana yang mengganti mixer dengan MLP atas lag berurutan.
+
+Arsitektur dan checkpoint dipilih dengan AP validasi 2025, ambang dengan F1 validasi. Hanya pemenang dievaluasi pada test historis 2026. Output tetap satu skor per patch 32×32 untuk 16 hari setelah akhir observasi. Laporan/peta di `artifacts/reports/patch_temporal/` dan checkpoint di `artifacts/models/patch_temporal/model.pt`.
+
+| Kandidat tunggal | AP validasi 2025 | AP test 2026 | AP rata-rata per periode positif | F1 test |
+| --- | ---: | ---: | ---: | ---: |
+| Residual periodik (kontrol) | 0,3443 | 0,7774 | 0,5450 | 0,7093 |
+| sLSTM | 0,3503 | 0,7750 | 0,5500 | 0,7085 |
+| TSMixer ringan | 0,3387 | — | — | — |
+| Dense lag | 0,3376 | — | — | — |
+
+Metrik test kontrol berasal dari eksperimen `--paper` sebelumnya. sLSTM terpilih pada epoch 6; ambang validasi 0,653 menghasilkan 22 TP tambahan dan 44 FP tambahan terhadap kontrol. Kenaikan kecil pada ranking per periode tidak diikuti kenaikan AP gabungan. Pertahankan kontrol periodik untuk AP gabungan; hasil belum diuji di luar test historis 2026.

@@ -148,7 +148,7 @@ def embedded_network(torch, context_size, method, knots, *, remask=False):
             if remask:
                 self.reconstruction = nn.Linear(96, count)
 
-        def forward(self, context, raster=None, *, reconstruct=False):
+        def encode(self, context):
             values, known = context.chunk(2, dim=-1)
             if method == "ple":
                 basis = piecewise_values(values, self.knots)
@@ -157,7 +157,10 @@ def embedded_network(torch, context_size, method, knots, *, remask=False):
                 basis = torch.cat((phase.cos(), phase.sin()), dim=-1)
             encoded = torch.einsum("bfd,fde->bfe", basis, self.embedding)
             x = self.input(torch.cat((context, (encoded * known[..., None]).flatten(1)), dim=-1))
-            hidden = x + self.residual(x)
+            return x + self.residual(x)
+
+        def forward(self, context, raster=None, *, reconstruct=False):
+            hidden = self.encode(context)
             logits = self.head(hidden).squeeze(1)
             return (logits, self.reconstruction(hidden)) if reconstruct else logits
 
@@ -326,6 +329,24 @@ def robustness_trials(datasets, features, zero, torch, device):
     return trials, candidate_metrics
 
 
+def context_builder(raw, rows, grid, inside, active, datasets, *, fix_missing=False):
+    history = historical_rates(raw, grid, rows, inside, active)
+    weather, normal = climate(raw, grid, rows, inside, active)
+    fire_periods = set(zip(rows.target_start, rows.target_end, strict=True))
+    fires = {row.input_start: fraction if (row.input_start, row.input_end) in fire_periods
+             else np.full_like(fraction, np.nan)
+             for group, _, _, recent in datasets.values()
+             for row, fraction in zip(group.itertuples(index=False), recent, strict=True)}
+
+    def context(split):
+        d = datasets[split]
+        values = np.concatenate((spatial_features(d, active, history),
+                                 extra_context(d[0], weather, normal, fires, active)), axis=-1)
+        return mark_missing_stats(values) if fix_missing else values
+
+    return context
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample", default="20260728", help="Test input start date for the example PNG")
@@ -346,19 +367,7 @@ def main():
     inside = tiles(region)
     active = inside.any(axis=(-2, -1))
     datasets = prepare(RAW, rows, grid, region, inside[active], active)
-    history = historical_rates(RAW, grid, rows, inside[active], active)
-    weather, normal = climate(RAW, grid, rows, inside[active], active)
-    fire_periods = set(zip(rows.target_start, rows.target_end, strict=True))
-    fires = {row.input_start: fraction if (row.input_start, row.input_end) in fire_periods
-             else np.full_like(fraction, np.nan)
-             for group, _, _, recent in datasets.values()
-             for row, fraction in zip(group.itertuples(index=False), recent, strict=True)}
-
-    def context(split):
-        d = datasets[split]
-        values = np.concatenate((spatial_features(d, active, history),
-                                 extra_context(d[0], weather, normal, fires, active)), axis=-1)
-        return mark_missing_stats(values) if args.robust else values
+    context = context_builder(RAW, rows, grid, inside[active], active, datasets, fix_missing=args.robust)
 
     train = context("train")
     mean = np.nanmean(train, axis=(0, 1))
