@@ -8,6 +8,7 @@ import pandas as pd
 import rasterio
 from rasterio.transform import from_origin
 
+from patch_cnn import PATCH, encode, patch_labels, tiles
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
 
@@ -59,6 +60,23 @@ class ForecastContract(unittest.TestCase):
         x = np.array([0, 1.5, 3, np.nan, 1])
         np.testing.assert_allclose(condition(x, np.ones(5), np.array([2, 2, 2, 2, 1]), 0.02),
                                    [0, 50, 100, np.nan, np.nan], equal_nan=True)
+
+
+class PatchContract(unittest.TestCase):
+    def test_nonoverlapping_tiles_keep_partial_edges_and_ignore_unknown(self):
+        area = np.ones((PATCH + 1, 2 * PATCH), dtype=bool)
+        area[-1, :PATCH] = False
+        labels = np.zeros(area.shape, dtype=np.uint8)
+        labels[0, PATCH - 1] = 1
+        labels[-1, :PATCH] = 1  # Fire outside the study area does not count.
+        labels[0:7, PATCH:] = 255  # 7/32 unknown: not eligible as a negative.
+        np.testing.assert_array_equal(patch_labels(tiles(labels, 255), tiles(area)), [[1, -1], [-1, 0]])
+        labels[0, PATCH] = 1  # A known positive takes precedence over poor coverage.
+        np.testing.assert_array_equal(patch_labels(tiles(labels, 255), tiles(area)), [[1, 1], [-1, 0]])
+
+    def test_input_nodata_is_distinct_from_valid_values_and_clipping(self):
+        np.testing.assert_array_equal(encode(np.array([np.nan, -1, 0, 0.5, 1, 2]), 0, 1),
+                                      [0, 1, 1, 128, 255, 255])
 
 
 if __name__ == "__main__":

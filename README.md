@@ -61,3 +61,27 @@ EDA mencakup 246 periode dengan grid EPSG:4326 beresolusi sekitar 1 km dan 536.5
 | Skor konstan | 0,00300 | 1,00% | 5,00% |
 
 Top-k dihitung per periode pada sel dengan label diketahui. Model lebih baik untuk pemeringkatan secara keseluruhan, tetapi tidak mengungguli deteksi api terkini di top 1%. Brier score test lebih buruk dari probabilitas konstan (0,00343 vs 0,00300); jangan gunakan skornya sebagai probabilitas absolut untuk alarm.
+
+### CNN: satu skor per patch 32×32
+
+Setelah data mentah tersedia, instal PyTorch di `.venv` yang sama (CUDA 12.8 untuk GPU NVIDIA yang mendukung):
+
+```bash
+uv pip install --python .venv/bin/python torch==2.8.0 --index https://download.pytorch.org/whl/cu128
+.venv/bin/python -u patch_cnn.py --epochs 12
+```
+
+CNN menerima patch raster 32×32, stride 32, tanpa overlap. Patch tepi dipad sebagai NoData; hanya patch yang menyentuh wilayah studi diberi skor. Label positif berarti ada minimal satu piksel deteksi api dalam 16 hari setelah `input_end`; label negatif mensyaratkan ≥80% piksel dalam wilayah studi pada patch itu punya label diketahui. Patch dengan cakupan label kurang dan tanpa deteksi api diabaikan saat training dan scoring. Fitur raster, termasuk VCI dan `tsi_heat`, sama sumbernya dengan eksperimen piksel; tutupan lahan dienkode one-hot.
+
+Train 2021–2024, validasi 2025 memilih epoch (AP) dan ambang (F1), lalu test 2026 memakai keduanya tanpa penyetelan ulang. Baseline pemeringkatan patch adalah proporsi piksel dengan deteksi api pada periode input. Skor CNN belum dikalibrasi.
+
+Bobot tersimpan di `artifacts/models/patch_cnn.pt`. `artifacts/reports/patch_cnn/` berisi metrik, GeoTIFF tiap periode test (satu sel keluaran = 32×32 piksel sumber), dan dua PNG tiga panel: label, skor, serta TP/FP/FN/TN. `--sample YYYYMMDD` memilih awal observasi untuk contoh PNG; periode test terakhir selalu ikut.
+
+Run 12 epoch di RTX 3050, checkpoint terbaik epoch 6, ambang validasi 0,544.
+
+| Split | Patch dinilai | AP CNN | AP deteksi api periode input | F1 CNN |
+| --- | ---: | ---: | ---: | ---: |
+| Validasi 2025 | 12.603 | 0,274 | 0,164 | 0,334 |
+| Test 2026 | 11.440 | 0,743 | 0,573 | 0,694 |
+
+Prevalensi patch positif berbeda antara validasi (1,83%) dan test (15,10%). AP ini hanya untuk label patch dan tidak sebanding langsung dengan tabel LightGBM per piksel di atas.
