@@ -10,6 +10,7 @@ from rasterio.transform import from_origin
 
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
+from patch_single import patch_mean, standardized, trailing
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
 
@@ -92,6 +93,22 @@ class PatchExperimentContract(unittest.TestCase):
         np.testing.assert_allclose(scores, [0.5, 0.5])
         truth = [[-1, 1, 0], [0, 1, 0], [0, 0, -1]]
         self.assertAlmostEqual(macro_ap(np.array(truth), np.array([[1, 0.9, 0.2], [0.8, 0.7, 0.3], [0, 0, 1]])), 0.75)
+
+
+class ClimateContextContract(unittest.TestCase):
+    def test_antecedent_window_cannot_read_future_or_bridge_missing_dates(self):
+        end = pd.Timestamp("2025-08-17")
+        lag = pd.Timedelta(days=16)
+        x = {end - 2 * lag: np.array([3.0]), end: np.array([5.0]), end + lag: np.array([99.0])}
+        np.testing.assert_allclose(trailing(x, end, 3).ravel(), [5, np.nan, 3], equal_nan=True)
+
+    def test_patch_weather_and_missing_indicator_exclude_outside_region(self):
+        r = np.array([[2.0, np.nan, 100.0]])
+        inside = tiles(np.array([[True, True, False]]))
+        active = inside.any(axis=(-2, -1))
+        np.testing.assert_array_equal(patch_mean(r, inside[active], active), [2])
+        x = np.array([[np.nan, 8, 2]], dtype=np.float32)
+        np.testing.assert_array_equal(standardized(x, [1, 4, np.nan], [1, 2, 1]), [[0, 2, 0, 0, 1, 0]])
 
 
 if __name__ == "__main__":

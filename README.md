@@ -107,3 +107,15 @@ Pemenang: blend 25% CNN awal, 25% CNN multiskala, dan 50% booster (AP validasi 0
 | Precision | 68,97% | 64,23% |
 
 Blend melewatkan 215 patch positif lebih sedikit, dengan tambahan 249 positif palsu. Skor belum dikalibrasi sebagai probabilitas; test 2026 adalah evaluasi retrospektif, bukan holdout baru.
+
+### Model tunggal dengan fitur iklim dan riwayat api
+
+```bash
+.venv/bin/python -u patch_single.py
+```
+
+Eksperimen tanpa ensemble: bandingkan MLP konteks, CNN yang membaca piksel intra-patch, dan CNN yang membaca ringkasan patch bertetangga di grid; gunakan hanya satu checkpoint. Patch, label, horizon, dan split tahun tetap sama. Selain VCI, VHI, `tsi_heat` (TCI = `100 − tsi_heat`) dan stres ET/PET, konteks baru mencakup anomali musiman hujan dan kelembapan tanah terhadap 2015–2020, akumulasi hujan 32/64 hari, kelembapan tanah rata-rata/minimum 64 hari, dan deteksi api dari maksimum empat periode input terbaru beserta konteks tetangga. Akumulasi tidak menyambung periode yang hilang. Standardisasi konteks hanya memakai data train dan model menerima penanda fitur hilang.
+
+Arsitektur, checkpoint, dan ambang dipilih pada validasi 2025. Metrik dan peta test 2026 di `artifacts/reports/patch_single/`; checkpoint tunggal di `artifacts/models/patch_single/model.pt`.
+
+MLP konteks terpilih pada epoch 9 (AP validasi 0,333), di atas CNN intra-patch (0,330) dan CNN grid (0,305). Pada test historis 2026, AP naik dari 0,743 (CNN awal) ke 0,760 dan AP rata-rata per periode dari 0,485 ke 0,518. Pada ambang 0,493, F1 = 0,699, recall = 73,90%, precision = 66,30%. Model tunggal belum melampaui ensemble lama (AP 0,787; F1 0,721). Skor tidak dikalibrasi sebagai probabilitas dan belum diuji pada holdout waktu yang baru.
