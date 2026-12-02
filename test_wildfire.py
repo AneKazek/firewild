@@ -10,6 +10,7 @@ from rasterio.transform import from_origin
 
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
+from patch_robust import BAND_COUNT, BAND_INDEX, focal_loss, hide_groups, mark_missing_stats
 from patch_single import numerical_knots, patch_mean, piecewise_values, standardized, trailing
 from wildfire import AUX, Grid, condition, make_features, period_index, validate_windows
 
@@ -122,6 +123,40 @@ class ClimateContextContract(unittest.TestCase):
         x = torch.tensor([[4., 5.], [8., 5.]])
         torch.testing.assert_close(piecewise_values(x, boundaries),
                                    torch.tensor([[[0., 0.5], [0., 0.]], [[0., 1.], [0., 0.]]]))
+
+
+class RobustnessContract(unittest.TestCase):
+    def test_modis_outage_masks_dependent_indices_but_not_weather(self):
+        n = BAND_COUNT
+        ndvi, vhi, soil = [BAND_INDEX[b] for b in ("ndvi", "vhi", "soil_moisture")]
+        raw = np.ones((2, 4 * n), dtype=np.float32)
+        raw[0, 3 * n + ndvi] = 0
+        mark_missing_stats(raw)
+        self.assertTrue(np.isnan(raw[0, [ndvi, n + ndvi, 2 * n + ndvi]]).all())
+        self.assertEqual(raw[0, soil], 1)
+        x = standardized(raw, np.zeros(4 * n), np.ones(4 * n))
+        hidden = hide_groups(x, np.array([[True, False, False], [False, False, False]]), np.zeros(4 * n))
+        self.assertFalse(hidden[0, ndvi])  # Natural NoData must never be a reconstruction target.
+        self.assertTrue(hidden[0, vhi])
+        self.assertEqual(x[0, 4 * n + vhi], 0)
+        self.assertEqual(x[0, 3 * n + vhi], 0)
+        self.assertEqual(x[0, 4 * n + 3 * n + vhi], 1)  # Coverage of zero is known, not missing.
+        self.assertEqual(x[0, soil], 1)
+        np.testing.assert_array_equal(x[1], np.ones(8 * n))
+
+    def test_focal_loss_preserves_class_weight_and_emphasizes_hard_examples(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check focal loss")
+        target = torch.tensor([0., 1.])
+        logits = torch.tensor([-4., -4.], requires_grad=True)
+        weight = torch.tensor(5.)
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(logits, target, pos_weight=weight)
+        torch.testing.assert_close(focal_loss(logits, target, weight, torch, gamma=0), bce)
+        focal_loss(logits, target, weight, torch, gamma=2).backward()
+        self.assertLess(abs(logits.grad[0]), 0.001)
+        self.assertLess(logits.grad[1], -1)
 
 
 if __name__ == "__main__":

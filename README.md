@@ -135,3 +135,24 @@ Mengadaptasi [On Embeddings for Numerical Features in Tabular Deep Learning](htt
 | Residual + embedding periodik | 0,344 | 0,777 | 0,709 | 71,20% | 70,66% |
 
 Pemenang epoch 5, ambang validasi 0,601. Dibanding MLP konteks, model periodik menghasilkan 155 positif palsu lebih sedikit dan melewatkan 56 patch positif tambahan pada ambang masing-masing. AP rata-rata per periode dengan kebakaran naik dari 0,518 ke 0,545; AP gabungan masih di bawah ensemble lama (0,787). Perbandingan membandingkan paket arsitektur, bukan ablation yang memisahkan efek encoding dari blok residual. Test 2026 tetap evaluasi historis dan skor belum dikalibrasi.
+
+### Robustness: NoData dan kelas positif langka
+
+```bash
+.venv/bin/python -u patch_single.py --robust
+```
+
+Keempat kandidat memakai backbone residual periodik yang sama: BCE berbobot sebagai kontrol, [Focal Loss](https://arxiv.org/abs/1708.02002) (`gamma=2`), dan masing-masing dengan remasking. Semua kandidat mengabaikan label tidak diketahui dan memakai bobot positif `sqrt(n_negatif / n_positif)` dari train. Statistik band tanpa piksel valid ditandai hilang, bukan nol fisik. Adaptasi [ReMasker](https://arxiv.org/abs/2309.13793) menutup kelompok NDVI, LST, atau ET/PET beserta indeks turunannya saat training; loss tambahan merekonstruksi hanya statistik yang semula diketahui lalu disembunyikan. Head rekonstruksi tidak dipakai untuk inferensi; tidak ada model imputasi terpisah atau ensemble.
+
+Checkpoint tiap kandidat dipilih dengan AP validasi natural. Pemilihan kandidat memakai `0,8 × AP natural + 0,2 × AP outage` di validasi, dengan ambang F1 dari kondisi natural. Stress test outage menutup NDVI, LST, ET/PET dan turunannya sekaligus; hujan, kelembapan, tutupan lahan dan riwayat api tetap tersedia. Slice natural *low coverage* berarti NDVI atau LST tersedia di kurang dari 50% piksel patch. Laporan membandingkan pemenang dengan kontrol BCE pada input natural dan simulasi. Metrik dan peta di `artifacts/reports/patch_robust/`, checkpoint tunggal di `artifacts/models/patch_robust/model.pt`.
+
+Terpilih **BCE berbobot + remasking**, epoch 5, ambang validasi 0,624. Skor seleksi validasi 0,3412 vs 0,3404 kontrol. Focal saja (0,3340) dan focal + remasking (0,3302) tidak dipilih.
+
+| AP test 2026 | Kontrol BCE | BCE + remasking |
+| --- | ---: | ---: |
+| Natural, semua patch | 0,772 | 0,760 |
+| Outage simulasi, semua patch | 0,751 | 0,760 |
+| Natural, NDVI/LST low coverage (4.165 patch) | 0,770 | 0,761 |
+| Outage simulasi pada slice low coverage | 0,747 | 0,760 |
+
+Remasking menstabilkan AP saat outage simulasi, tetapi bukan pengganti model periodik sebelumnya untuk input natural (AP 0,777 dan F1 0,709, vs 0,760 dan 0,680). Train memiliki 1.783 patch positif dan 46.915 negatif; validation/test tidak di-resample. Outage bukan observasi lapangan dan hasil belum diuji pada holdout baru.

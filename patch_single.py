@@ -9,6 +9,7 @@ from sklearn.metrics import average_precision_score
 
 from patch_cnn import CHANNELS, PATCH, export_maps, f1_threshold, metrics, model_input, prepare, tiles
 from patch_experiment import historical_rates, macro_ap, spatial_context, spatial_features
+from patch_robust import GROUPS, MASK_PROBABILITY, coverage_report, focal_loss, hide_groups, mark_missing_stats
 from wildfire import HORIZON, RAW, REFERENCE_END, REPORTS, Grid, load_manifest, slot
 
 NAME = "patch_single"
@@ -127,7 +128,7 @@ def piecewise_values(values, knots):
     return encoded * (width > 0)
 
 
-def embedded_network(torch, context_size, method, knots):
+def embedded_network(torch, context_size, method, knots, *, remask=False):
     nn = torch.nn
     count = context_size // 2
 
@@ -144,8 +145,10 @@ def embedded_network(torch, context_size, method, knots):
             self.residual = nn.Sequential(nn.Linear(96, 128), nn.SiLU(), nn.Dropout(0.25),
                                           nn.Linear(128, 96), nn.Dropout(0.15))
             self.head = nn.Linear(96, 1)
+            if remask:
+                self.reconstruction = nn.Linear(96, count)
 
-        def forward(self, context, raster=None):
+        def forward(self, context, raster=None, *, reconstruct=False):
             values, known = context.chunk(2, dim=-1)
             if method == "ple":
                 basis = piecewise_values(values, self.knots)
@@ -154,7 +157,9 @@ def embedded_network(torch, context_size, method, knots):
                 basis = torch.cat((phase.cos(), phase.sin()), dim=-1)
             encoded = torch.einsum("bfd,fde->bfe", basis, self.embedding)
             x = self.input(torch.cat((context, (encoded * known[..., None]).flatten(1)), dim=-1))
-            return self.head(x + self.residual(x)).squeeze(1)
+            hidden = x + self.residual(x)
+            logits = self.head(hidden).squeeze(1)
+            return (logits, self.reconstruction(hidden)) if reconstruct else logits
 
     return Model()
 
@@ -175,7 +180,8 @@ def predict(model, features, x, torch, device):
     return np.concatenate(predictions).reshape(features.shape[:2])
 
 
-def fit(datasets, features, with_raster, torch, device, *, embedding=None, knots=None):
+def fit(datasets, features, with_raster, torch, device, *, embedding=None, knots=None,
+        gamma=0, coverage_zero=None):
     torch.manual_seed(917)
     rng = np.random.default_rng(917)
     _, x, y, _ = datasets["train"]
@@ -185,13 +191,15 @@ def fit(datasets, features, with_raster, torch, device, *, embedding=None, knots
     labels = y.ravel()
     seen = np.flatnonzero(labels >= 0)
     valid = yv >= 0
+    remask = coverage_zero is not None
     model = (network(torch, context.shape[-1], with_raster) if embedding is None
-             else embedded_network(torch, context.shape[-1], embedding, knots)).to(device)
+             else embedded_network(torch, context.shape[-1], embedding, knots, remask=remask)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     epochs = 24
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, eta_min=0.0001)
-    loss = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(np.sqrt((labels == 0).sum() / (labels == 1).sum()),
-                                                              device=device, dtype=torch.float32))
+    weight = torch.tensor(np.sqrt((labels == 0).sum() / (labels == 1).sum()), device=device, dtype=torch.float32)
+    loss = torch.nn.BCEWithLogitsLoss(pos_weight=weight)
+    augmentation = np.random.default_rng(224)
     best_ap = -1
     for epoch in range(1, epochs + 1):
         model.train()
@@ -199,14 +207,26 @@ def fit(datasets, features, with_raster, torch, device, *, embedding=None, knots
         for ids in np.array_split(order, (len(order) + 255) // 256):
             target = torch.from_numpy(labels[ids]).to(device=device, dtype=torch.float32)
             optimizer.zero_grad(set_to_none=True)
-            loss(batch_scores(model, context, raster, ids, torch, device), target).backward()
+            auxiliary = 0
+            if remask:
+                sample = context[ids]
+                original = torch.from_numpy(sample[:, :sample.shape[-1] // 2].copy()).to(device)
+                drops = augmentation.random((len(ids), len(GROUPS))) < MASK_PROBABILITY
+                hidden = torch.from_numpy(hide_groups(sample, drops, coverage_zero)).to(device)
+                logits, recovered = model(torch.from_numpy(sample).to(device), reconstruct=True)
+                error = torch.nn.functional.smooth_l1_loss(recovered, original, reduction="none")
+                auxiliary = 0.15 * (error * hidden).sum() / hidden.sum().clamp_min(1)
+            else:
+                logits = batch_scores(model, context, raster, ids, torch, device)
+            classification = focal_loss(logits, target, weight, torch, gamma) if gamma else loss(logits, target)
+            (classification + auxiliary).backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
             optimizer.step()
         schedule.step()
         p = predict(model, features["val"], xv if with_raster else None, torch, device)
         ap = average_precision_score(yv[valid], p[valid])
         print(f"model={embedding or ('context_cnn' if with_raster else 'context_mlp')} "
-              f"epoch={epoch:02d} validation AP={ap:.5f}", flush=True)
+              f"remask={remask} gamma={gamma} epoch={epoch:02d} validation AP={ap:.5f}", flush=True)
         if ap > best_ap:
             best_ap, best_epoch, best_p = ap, epoch, p
             weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -277,10 +297,41 @@ def fit_grid(features, y, yv, active, torch, device):
     return float(best_ap), best_epoch, best_p, weights
 
 
+def outage_features(features, zero):
+    corrupted = features.copy()
+    hide_groups(corrupted, np.ones(features.shape[:-1] + (len(GROUPS),), dtype=bool), zero)
+    return corrupted
+
+
+ROBUST_TRIALS = {"weighted_bce": (0, False), "focal": (2, False),
+                 "masked_bce": (0, True), "masked_focal": (2, True)}
+
+
+def robustness_trials(datasets, features, zero, torch, device):
+    trials, candidate_metrics = {}, {}
+    xv = outage_features(features["val"], zero)
+    yv = datasets["val"][2]
+    known = yv >= 0
+    for name, (gamma, remask) in ROBUST_TRIALS.items():
+        trial = fit(datasets, features, False, torch, device, embedding="periodic",
+                    gamma=gamma, coverage_zero=zero if remask else None)
+        ap, _, _, state = trial
+        model = embedded_network(torch, xv.shape[-1], "periodic", None, remask=remask).to(device)
+        model.load_state_dict(state)
+        p = predict(model, xv, None, torch, device)
+        outage_ap = float(average_precision_score(yv[known], p[known]))
+        candidate_metrics[name] = dict(natural_ap=ap, outage_ap=outage_ap, objective=0.8 * ap + 0.2 * outage_ap)
+        print(f"{name}: {candidate_metrics[name]}", flush=True)
+        trials[name] = trial
+    return trials, candidate_metrics
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample", default="20260728", help="Test input start date for the example PNG")
-    parser.add_argument("--paper", action="store_true", help="Compare paper-inspired numerical encoders without ensembling")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--paper", action="store_true", help="Compare paper-inspired numerical encoders without ensembling")
+    mode.add_argument("--robust", action="store_true", help="Compare remasking and focal loss on the periodic network")
     args = parser.parse_args()
     import torch
 
@@ -305,13 +356,18 @@ def main():
 
     def context(split):
         d = datasets[split]
-        return np.concatenate((spatial_features(d, active, history), extra_context(d[0], weather, normal, fires, active)), axis=-1)
+        values = np.concatenate((spatial_features(d, active, history),
+                                 extra_context(d[0], weather, normal, fires, active)), axis=-1)
+        return mark_missing_stats(values) if args.robust else values
 
     train = context("train")
     mean = np.nanmean(train, axis=(0, 1))
     scale = np.maximum(np.nanstd(train, axis=(0, 1)), 1e-5)
     features = {"train": standardized(train, mean, scale), "val": standardized(context("val"), mean, scale)}
-    if args.paper:
+    if args.robust:
+        zero = standardized(np.zeros_like(mean), mean, scale)[:len(mean)]
+        trials, robust_metrics = robustness_trials(datasets, features, zero, torch, device)
+    elif args.paper:
         candidates = (("context_mlp", None), ("ple", "ple"), ("periodic", "periodic"))
         knots = numerical_knots(features["train"])
         trials = {name: fit(datasets, features, False, torch, device, embedding=embedding, knots=knots)
@@ -320,11 +376,14 @@ def main():
         trials = {name: fit(datasets, features, use_raster, torch, device)
                   for name, use_raster in (("context_mlp", False), ("context_cnn", True))}
         trials["grid_cnn"] = fit_grid(features, datasets["train"][2], datasets["val"][2], active, torch, device)
-    name = max(trials, key=lambda key: trials[key][0])
+    name = (max(robust_metrics, key=lambda key: robust_metrics[key]["objective"]) if args.robust
+            else max(trials, key=lambda key: trials[key][0]))
     _, epoch, val_scores, state = trials[name]
     use_raster = name == "context_cnn"
     size = features["train"].shape[-1]
-    if name in ("ple", "periodic"):
+    if args.robust:
+        model = embedded_network(torch, size, "periodic", None, remask=ROBUST_TRIALS[name][1])
+    elif name in ("ple", "periodic"):
         model = embedded_network(torch, size, name, knots)
     elif name == "grid_cnn":
         model = grid_network(torch, size)
@@ -336,7 +395,8 @@ def main():
     threshold = f1_threshold(yv, val_scores)
     print(f"Selected {name} epoch {epoch} threshold {threshold:.6f}", flush=True)
     group, test_x, test_y, baseline = datasets["test"]
-    test_features = standardized(context("test"), mean, scale)
+    test_context = context("test")
+    test_features = standardized(test_context, mean, scale)
     if name == "grid_cnn":
         model.eval()
         with torch.inference_mode():
@@ -350,12 +410,24 @@ def main():
                   test=metrics(test_y, test_scores, baseline, threshold))
     result["val"]["mean_window_ap_positive_windows"] = macro_ap(yv, val_scores)
     result["test"]["mean_window_ap_positive_windows"] = macro_ap(test_y, test_scores)
-    output_name = "patch_paper" if args.paper else NAME
+    if args.robust:
+        control = embedded_network(torch, size, "periodic", None).to(device)
+        control.load_state_dict(trials["weighted_bce"][3])
+        clean_control = predict(control, test_features, None, torch, device)
+        outage = outage_features(test_features, zero)
+        result["robustness"] = dict(
+            candidate_validation=robust_metrics,
+            selected_test=coverage_report(test_context, test_y, test_scores, predict(model, outage, None, torch, device)),
+            control_test=coverage_report(test_context, test_y, clean_control, predict(control, outage, None, torch, device)),
+        )
+    output_name = "patch_robust" if args.robust else "patch_paper" if args.paper else NAME
     folder = export_maps(REPORTS, grid, active, group, test_y, test_scores, threshold, args.sample, name=output_name)
     (folder / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     models = Path("artifacts/models") / output_name
     models.mkdir(parents=True, exist_ok=True)
-    torch.save(dict(state=state, architecture=name, context_size=size, threshold=threshold,
+    torch.save(dict(state=state, architecture="periodic" if args.robust else name, context_size=size,
+                    remask=args.robust and ROBUST_TRIALS[name][1], threshold=threshold,
+                    mark_missing_stats=args.robust, training_variant=name,
                     mean=torch.from_numpy(mean), scale=torch.from_numpy(scale)), models / "model.pt")
     print(json.dumps(result, indent=2), flush=True)
 
