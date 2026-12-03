@@ -66,7 +66,7 @@ def climate_mean(catalog, dates, start, n):
     return ((total[0] + 0.02) / (total[1] + 1)).astype(np.float32)
 
 
-def prepare(rows, grid, region, rr, cc, codes, zones, area):
+def prepare(rows, grid, region, rr, cc, codes, zones, area, *, on_window=None):
     n = len(area)
     catalog = {}
     reference_dates = []
@@ -88,6 +88,8 @@ def prepare(rows, grid, region, rr, cc, codes, zones, area):
         if row.input_start.year < 2021:
             for name in ("et", "pet", "evaporative_stress", "water_balance"):
                 data[name].fill(np.nan)
+        if on_window is not None:
+            on_window(data)
         values = summaries(data, order, offsets, area)
         normal = climate_mean(catalog, reference_dates, row.input_end, n)
         raw_lags = []

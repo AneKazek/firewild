@@ -9,6 +9,7 @@ import rasterio
 from rasterio.transform import from_origin
 
 from patch_burden import climate_mean, zone_counts, zone_layout
+from patch_burden_image import BANDS, image_zones, monitoring, network as image_count_network, objective
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_front import fire_front, rank_loss
@@ -271,6 +272,52 @@ class BurdenContract(unittest.TestCase):
         historic = pd.Timestamp("2016-08-13")
         index = {historic: ([4], [1.0]), start: ([999], [1.0])}
         np.testing.assert_allclose(climate_mean(index, [historic], start, 1), [2.01])
+
+
+class ImageBurdenContract(unittest.TestCase):
+    def test_image_keeps_positions_and_masks_other_provinces(self):
+        provinces = np.array([[1, 1, 2], [1, 2, 0]], dtype=np.uint8)
+        region = provinces > 0
+        rr, cc, _, inside, _ = zone_layout(provinces)
+        data = {b: np.ones(region.sum(), dtype=np.float32) for b in BANDS}
+        data["ndvi"] = np.array([0.1, 0.9, 0.8, np.nan, 0.6], dtype=np.float32)
+        data["land_cover"] = np.array([1, 2, 3, 4, 5])
+        x = image_zones(data, region, rr, cc, inside)
+        self.assertGreater(x[0, 0, 0, 1], x[0, 0, 0, 0])
+        self.assertEqual(x[0, 0, 1, 0], 0)  # NDVI NoData inside the first province.
+        self.assertEqual(x[0, -2, 1, 0], 255)
+        self.assertTrue((x[0, :, 0, 2] == 0).all())  # Second province, same patch.
+        self.assertEqual(x[1, -1, 0, 2], 3)
+
+    def test_monitoring_uses_area_and_does_not_peek_at_target_coverage(self):
+        area = np.array([5, 5, 90])
+        y = np.array([[99, 4, 7]])
+        pred = np.array([[9, 8, 1]])
+        support = np.array([[0.5, 1, 1]])
+        result = monitoring(y, pred, support, np.array([[1, 0, 1]]), area)
+        self.assertAlmostEqual(result["area_fraction"], 0.10)
+        self.assertEqual(result["captured"], 4)
+        self.assertEqual(result["observed_total"], 11)
+        self.assertEqual(result["no_recent_fire_recall"], 1)
+
+    def test_aggregate_training_ignores_low_coverage_targets(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check spatial training")
+
+        x = torch.zeros((3, len(BANDS) + 2, PATCH, PATCH), dtype=torch.uint8)
+        x[:, -2] = 255
+        area = torch.full((3,), float(PATCH**2))
+        model = image_count_network(torch, 8, True)
+        p = model(x, torch.zeros(3, 8), area, torch.tensor([0.0, 5.0, 1.0]))
+        self.assertTrue(((p > 0) & (p <= area)).all())
+        coverage = torch.tensor([1., 1., 0.5])
+        province = torch.tensor([[1., 0.], [0., 1.], [0., 1.]])
+        loss = objective(p, torch.tensor([1., 2., 0.]), coverage, province, True)
+        torch.testing.assert_close(loss, objective(p, torch.tensor([1., 2., 999.]), coverage, province, True))
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.image[0].weight.grad).all())
 
 
 if __name__ == "__main__":

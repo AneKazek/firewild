@@ -261,3 +261,27 @@ Model Poisson langsung terpilih (epoch 3): deviance rata-rata dua fold **32,9% l
 | MAE total Kalimantan per periode | 1.160,5 | 1.093,5 | 902,2 |
 
 Deviance per zona juga lebih kecil daripada persistensi di semua provinsi, tetapi MAE total Kalimantan Timur tidak. Pada zona yang dapat dinilai, model mengestimasi 15.281 deteksi, sementara MODIS mencatat 30.347 (undercount 49,6%). Angka ini tidak menjamin ketepatan prakiraan beban absolut atau saat musim ekstrem; gunakan untuk prioritas relatif. Metrik regresi ini tidak bisa dibandingkan langsung dengan AP klasifikasi/segmentasi. Tahun test 2026 sudah dipakai untuk eksperimen sebelumnya; belum ada konfirmasi pada tahun baru.
+
+### Beban deteksi dari citra: CNN 32×32
+
+```bash
+.venv/bin/python -u patch_burden_image.py --sample 20260728
+```
+
+Target, cakupan label minimum 80%, 703 zona, dan horizon 16 hari sama dengan eksperimen regresi sebelumnya. Satu jaringan menggabungkan CNN pada patch multiband yang dipotong menurut batas provinsi dengan embedding fitur kontekstual. Sentinel NoData pada citra dan indikator missing pada statistik dipertahankan. Loss Poisson dibandingkan pada tiga resep: per zona saja, ditambah loss agregat provinsi dan Kalimantan, serta varian agregat dengan offset deteksi periode input. Prediksi provinsi merupakan penjumlahan zona, bukan model tambahan.
+
+Resep/epoch dipilih berdasarkan 70% deviance zona dan 30% MAE total Kalimantan, keduanya dinormalisasi terhadap persistensi lalu dirata-ratakan di validasi maju 2023 dan 2025. Model dipasang ulang sampai 2025 dan dievaluasi pada test historis 2026 tanpa memilih ulang. Metrik mencakup deviance Poisson, MAE per zona, MAE total per periode, bias total, dan recall pada anggaran pemantauan tetap. Anggaran **maksimum 10% luas grid Kalimantan** per periode menggunakan densitas prakiraan, memilih zona utuh sebelum melihat target. Recall zona tanpa deteksi pada input dihitung terpisah (bukan bukti lokasi penyalaan baru).
+
+`artifacts/reports/patch_burden_image/` memuat metrik, peta PNG, GeoTIFF densitas, dan CSV prediksi untuk 19 periode. CSV model `patch_burden` sebelumnya otomatis menjadi pembanding jika tersedia dan cocok. Checkpoint jaringan tunggal: `artifacts/models/patch_burden_image/model.pt`. Warna peta menunjukkan densitas per zona, bukan peringkat piksel intra-zona atau perimeter kebakaran.
+
+CNN dengan loss zona saja menang di validasi (epoch 7; skor relatif 0,655, dibanding 0,671 untuk loss multiskala dan 0,729 untuk multiskala + offset lag).
+
+| Test historis 2026 | Persistensi | Klimatologi | Model ringkasan | CNN citra |
+| --- | ---: | ---: | ---: | ---: |
+| Deviance Poisson per zona ↓ | 6,533 | 6,643 | 4,007 | **3,231** |
+| MAE per zona ↓ | 2,350 | 2,027 | **1,849** | 1,923 |
+| MAE total Kalimantan per periode ↓ | 1.160 | 1.093 | 902 | **705** |
+| Deteksi tercakup dalam ≤10% area ↑ | 50,33% | 46,54% | 53,14% | **54,78%** |
+| Recall pada zona tanpa deteksi input ↑ | 0,29% | **26,58%** | 10,65% | 8,88% |
+
+CNN memprioritaskan 16.624 dari 30.347 deteksi (497 lebih banyak dari model ringkasan). Total prediksi 27.324, masih 10,0% di bawah observasi tetapi lebih dekat dibanding model ringkasan (49,6% di bawah). Pada MAE zona dan recall untuk zona tanpa deteksi input, CNN tidak mengalahkan semua baseline. Deviasi Poisson dan MAE dihitung hanya pada zona dengan label cukup; anggaran dipilih tanpa memakai cakupan target. Karena 2026 sudah pernah dipakai, hasil ini belum membuktikan skill di musim baru.
