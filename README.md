@@ -285,3 +285,22 @@ CNN dengan loss zona saja menang di validasi (epoch 7; skor relatif 0,655, diban
 | Recall pada zona tanpa deteksi input ↑ | 0,29% | **26,58%** | 10,65% | 8,88% |
 
 CNN memprioritaskan 16.624 dari 30.347 deteksi (497 lebih banyak dari model ringkasan). Total prediksi 27.324, masih 10,0% di bawah observasi tetapi lebih dekat dibanding model ringkasan (49,6% di bawah). Pada MAE zona dan recall untuk zona tanpa deteksi input, CNN tidak mengalahkan semua baseline. Deviasi Poisson dan MAE dihitung hanya pada zona dengan label cukup; anggaran dipilih tanpa memakai cakupan target. Karena 2026 sudah pernah dipakai, hasil ini belum membuktikan skill di musim baru.
+
+### Klasifikasi patch multiskala tanpa ensemble
+
+```bash
+.venv/bin/python -u patch_multiscale.py --sample 20260728
+```
+
+Kembali ke benchmark klasifikasi patch 32×32: satu skor apakah MODIS akan mendeteksi api di patch selama `[input_end, input_end + 16 hari)`. Input CNN merangkum blok 4×4 dengan rata-rata piksel valid dan fraksi cakupan terpisah, serta komposisi tutupan lahan. Ringkasan citra digabung di dalam satu jaringan dengan embedding periodik fitur konteks. Varian kedua menambahkan CNN dilatasi pada grid patch; varian ketiga menambahkan loss ranking hanya untuk pasangan positif-negatif dari jendela yang sama. Semua varian memakai BCE berbobot dari prevalensi train dan mengabaikan label tidak diketahui.
+
+Resep dipilih dengan rata-rata `(AP + F1) / 2` pada validasi maju 2024 dan 2025. Normalisasi hanya dari train pada tiap fold, dan target train tidak melewati awal tahun validasi. Test 2026 memakai satu checkpoint dan ambang F1 dari fold 2025 tanpa penyetelan ulang. Artefak: `artifacts/reports/patch_multiscale/` (metrik, peta, dan GeoTIFF) dan `artifacts/models/patch_multiscale/model.pt`.
+
+Varian **CNN tetangga tanpa loss ranking** terpilih (epoch 16, ambang 0,728). Perbandingan memakai 11.440 patch-periode berlabel yang sama:
+
+| Test historis 2026 | AP | ROC-AUC | Precision | Recall | F1 | AP rata-rata per periode positif |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Residual periodik | 0,7774 | 0,9385 | 71,20% | 70,66% | 0,7093 | 0,5450 |
+| CNN multiskala + tetangga | 0,7773 | 0,9415 | 69,47% | 74,02% | 0,7167 | 0,5476 |
+
+Model baru melewatkan 58 patch positif lebih sedikit, dengan tambahan 68 alarm palsu. AP gabungan praktis tidak berubah. Bootstrap berpasangan atas 19 periode (2.000 resampel) memberi rentang persentil 95% untuk selisih F1 sebesar −0,0033 hingga +0,0226; kenaikan belum konsisten. Peta tetap menunjukkan skor per patch, bukan segmentasi piksel atau probabilitas terkalibrasi. Contoh `map_20260813.png` memprakirakan periode 13–28 Agustus 2026 dari observasi yang berakhir 13 Agustus. Tahun 2026 sudah berulang kali digunakan sebagai benchmark, bukan holdout baru.

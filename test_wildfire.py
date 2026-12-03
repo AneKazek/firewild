@@ -10,7 +10,7 @@ from rasterio.transform import from_origin
 
 from patch_burden import climate_mean, zone_counts, zone_layout
 from patch_burden_image import BANDS, image_zones, monitoring, network as image_count_network, objective
-from patch_cnn import PATCH, encode, patch_labels, tiles
+from patch_cnn import CHANNELS, PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_front import fire_front, rank_loss
 from patch_hierarchy import shortlist, stitch as stitch_hierarchy, tile_grid
@@ -318,6 +318,40 @@ class ImageBurdenContract(unittest.TestCase):
         torch.testing.assert_close(loss, objective(p, torch.tensor([1., 2., 999.]), coverage, province, True))
         loss.backward()
         self.assertTrue(torch.isfinite(model.image[0].weight.grad).all())
+
+
+class MultiscalePatchContract(unittest.TestCase):
+    def test_subcell_distinguishes_missing_from_low_values(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to pool image patches")
+        from patch_multiscale import BANDS as IMAGE_BANDS, subcells
+
+        image = torch.zeros((1, len(CHANNELS), PATCH, PATCH), dtype=torch.uint8)
+        image[:, IMAGE_BANDS[0], 5, 9] = 128
+        image[:, -2, 4:8, 8:12] = 255
+        image[:, -1, 4:8, 8:12] = 3
+        pooled = subcells(image)
+        self.assertAlmostEqual(pooled[0, 0, 1, 2].item(), 128 / 255)
+        self.assertEqual(pooled[0, len(IMAGE_BANDS), 1, 2].item(), 1 / 16)
+        self.assertEqual(pooled[0, -15, 1, 2].item(), 1)
+        self.assertEqual(pooled[0, :, 2, 1].count_nonzero().item(), 0)
+
+    def test_rank_loss_ignores_unknown_and_cross_window_pairs(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required to check ranking")
+        from patch_multiscale import window_rank
+
+        labels = torch.tensor([[1, 0, -1], [1, -1, -1]])
+        logits = torch.tensor([[1.0, 0.0, 100.0], [-100.0, 0.0, 0.0]], requires_grad=True)
+        loss = window_rank(logits, labels)
+        self.assertAlmostEqual(loss.item(), torch.nn.functional.softplus(torch.tensor(-1.)).item())
+        loss.backward()
+        torch.testing.assert_close(logits.grad[:, 2], torch.zeros(2))
+        torch.testing.assert_close(logits.grad[1], torch.zeros(3))
 
 
 if __name__ == "__main__":
