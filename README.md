@@ -239,3 +239,25 @@ Empat kandidat (16/32 piksel × dengan/tanpa sLSTM) dipilih hanya di validasi 20
 | 32×32, sLSTM | 5 | 376 / 822 (45,74%) |
 
 Pemenang 32×32 + sLSTM mencakup **2.611/30.373 (8,60%)** deteksi pada test dengan 2.048 piksel per periode. U-Net lama mencakup 2.533 (8,34%) pada batas dua tingkat yang sama, atau 2.566 (8,45%) tanpa batas patch. Kenaikan ini khusus anggaran tersebut: AP piksel turun dari 0,0790 ke 0,0626 dan AP patch 32×32 dari 0,7774 (residual periodik lama) ke 0,6634. Anggaran nasional juga tidak menjamin pemerataan: pada test, Kalimantan Utara tidak punya deteksi tercakup (0/229). Belum ada evaluasi pada tahun baru; peta dipakai untuk urutan prioritas, bukan alarm atau estimasi luas kebakaran.
+
+### Target alternatif: beban deteksi per zona dalam 16 hari
+
+```bash
+.venv/bin/python -u patch_burden.py --sample 20260728
+```
+
+Target regresi adalah **jumlah piksel unik berlabel api MODIS** selama `[input_end, input_end + 16 hari)` dalam zona grid 32×32 yang dipotong menurut batas provinsi. Zona di perbatasan dibagi, bukan dihitung ganda. Ini berbeda dari label biner “ada api”: satu dan seratus deteksi tidak lagi dianggap sama. Nilai ini bukan jumlah kejadian api, luas terbakar, atau prediksi lokasi di dalam zona. Peta menampilkan jumlah prediksi per 1.000 piksel zona agar zona tepi yang lebih kecil dapat dibandingkan.
+
+Model memakai statistik raster dan fitur terbitan, cakupan NoData, komposisi tutupan lahan, klimatologi 2015–2017, dan lag deteksi sampai empat periode terdahulu. ET/PET gap-filled sebelum 2021 tidak dipakai sebagai prediktor. Zona dengan cakupan label target kurang dari 80% tidak masuk training maupun metrik. Saat training, likelihood memakai cakupan target sebagai exposure, sedangkan inferensi tidak membutuhkan cakupan target. Loss Poisson dan binomial negatif (terinspirasi [DeepAR](https://arxiv.org/abs/1704.04110), bukan replikasi DeepAR) dibandingkan pada satu jaringan residual periodik, dengan atau tanpa offset persistensi-musiman.
+
+Resep dan epoch dipilih dengan rata-rata deviance relatif terhadap persistensi pada dua fold maju (validasi 2023 dan 2025). Model terpilih kemudian dilatih ulang dengan data sampai 2025 dan dievaluasi pada 2026. Baseline persistensi memakai beban saat periode input; jika data sebelumnya tidak cukup, pakai klimatologi musiman. Tidak ada ensemble. Deviasi Poisson, MAE, dan hasil per provinsi tersimpan di `artifacts/reports/patch_burden/metrics.json`; `zone_forecasts.csv` berisi prediksi jumlah dan cakupan label, `zones.tif` berisi ID zona, dan GeoTIFF `density_*.tif` menyimpan **densitas zona**, bukan skor piksel. Checkpoint tunggal: `artifacts/models/patch_burden/model.pt`.
+
+Model Poisson langsung terpilih (epoch 3): deviance rata-rata dua fold **32,9% lebih rendah** dari persistensi. Pada test 2026 terdapat 703 zona per periode, dengan 13.185 zona-periode memenuhi cakupan label dari 19 periode.
+
+| Test 2026 (lebih rendah lebih baik) | Persistensi | Klimatologi | Model Poisson |
+| --- | ---: | ---: | ---: |
+| Deviance Poisson per zona | 6,533 | 6,643 | 4,007 |
+| MAE jumlah deteksi per zona | 2,350 | 2,027 | 1,849 |
+| MAE total Kalimantan per periode | 1.160,5 | 1.093,5 | 902,2 |
+
+Deviance per zona juga lebih kecil daripada persistensi di semua provinsi, tetapi MAE total Kalimantan Timur tidak. Pada zona yang dapat dinilai, model mengestimasi 15.281 deteksi, sementara MODIS mencatat 30.347 (undercount 49,6%). Angka ini tidak menjamin ketepatan prakiraan beban absolut atau saat musim ekstrem; gunakan untuk prioritas relatif. Metrik regresi ini tidak bisa dibandingkan langsung dengan AP klasifikasi/segmentasi. Tahun test 2026 sudah dipakai untuk eksperimen sebelumnya; belum ada konfirmasi pada tahun baru.

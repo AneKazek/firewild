@@ -8,6 +8,7 @@ import pandas as pd
 import rasterio
 from rasterio.transform import from_origin
 
+from patch_burden import climate_mean, zone_counts, zone_layout
 from patch_cnn import PATCH, encode, patch_labels, tiles
 from patch_experiment import blend, macro_ap, spatial_context
 from patch_front import fire_front, rank_loss
@@ -251,6 +252,25 @@ class HierarchyContract(unittest.TestCase):
             tiled = tile_grid(raster, size)
             active = np.ones(tiled.shape[:2], dtype=bool)
             np.testing.assert_array_equal(stitch_hierarchy(tiled[active], active, raster.shape), raster)
+
+
+class BurdenContract(unittest.TestCase):
+    def test_border_zones_partition_pixels_and_ignore_unknown_labels(self):
+        provinces = np.array([[1, 1, 2], [1, 2, 0]], dtype=np.uint8)
+        _, _, codes, inside, zones = zone_layout(provinces)
+        np.testing.assert_array_equal(codes, [1, 2])
+        np.testing.assert_array_equal(inside.sum(axis=(-2, -1)), [3, 2])
+        np.testing.assert_array_equal(zones, provinces)
+        labels = np.array([[1, 255, 1], [0, 255, 1]], dtype=np.uint8)
+        fire, observed = zone_counts(labels, zones, len(codes))
+        np.testing.assert_array_equal(fire, [1, 1])
+        np.testing.assert_array_equal(observed, [2, 1])
+
+    def test_seasonal_prior_only_uses_provided_completed_reference_dates(self):
+        start = pd.Timestamp("2026-08-13")
+        historic = pd.Timestamp("2016-08-13")
+        index = {historic: ([4], [1.0]), start: ([999], [1.0])}
+        np.testing.assert_allclose(climate_mean(index, [historic], start, 1), [2.01])
 
 
 if __name__ == "__main__":
