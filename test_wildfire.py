@@ -241,5 +241,44 @@ class EncoderContract(unittest.TestCase):
         torch.testing.assert_close(scores[:1], model(x[:1]))
 
 
+class AblationContract(unittest.TestCase):
+    def test_feature_intervention_preserves_unselected_values_and_original_input(self):
+        import torch
+        from patch_fire_ablation import feature_groups, missing_features
+
+        groups = feature_groups()
+        self.assertEqual(sorted(i for group in groups.values() for i in group), list(range(119)))
+        x = torch.arange(1., 239.).reshape(1, 1, 238)
+        original = x.clone()
+        a = missing_features(x, groups["lag_0"])
+        expected = [*groups["lag_0"], *(i + 119 for i in groups["lag_0"])]
+        self.assertEqual((a != original).flatten().nonzero().flatten().tolist(), expected)
+        self.assertEqual(torch.count_nonzero(a[..., expected]).item(), 0)
+        torch.testing.assert_close(x, original)
+
+    def test_temporary_interventions_use_the_intended_paths(self):
+        import torch
+        from patch_fire_ablation import intervene
+        from patch_fire_field import FireField
+        from patch_fire_sweep import network, predict
+
+        torch.manual_seed(917)
+        active = np.ones((2, 3), dtype=bool)
+        model = network(238, active).eval()
+        with torch.no_grad():
+            model.project.fusion.weight.fill_(0.1)
+        x = torch.randn(2, active.sum(), 238)
+        base = FireField(238, active)
+        base.project = model.project.project
+        base.local, base.coarse, base.output = model.local, model.coarse, model.output
+        original = predict(model, x)
+        np.testing.assert_array_equal(intervene(model, x, "no_temporal"), predict(base, x))
+        for variant in ("no_attention", "no_temporal_ffn", "no_patch_query", "no_position", "no_local_cnn",
+                        "no_coarse_cnn", "no_direct_spatial_path", "no_spatial_context"):
+            with self.subTest(variant=variant):
+                self.assertFalse(np.array_equal(intervene(model, x, variant), original))
+                np.testing.assert_array_equal(predict(model, x), original)
+
+
 if __name__ == "__main__":
     unittest.main()

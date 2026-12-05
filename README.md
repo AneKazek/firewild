@@ -45,6 +45,38 @@ Tanpa opsi `--model`, `patch_experiment.py` melatih kedua *baseline* klasik seca
 .venv/bin/python -u patch_fire_sweep.py --replay artifacts/models/patch_fire_sweep_encoder/model.pt
 ```
 
+## Studi ablasi pada checkpoint
+
+```bash
+.venv/bin/python -u patch_fire_ablation.py --checkpoint artifacts/models/patch_fire_sweep_encoder/model.pt
+```
+
+Studi ini menonaktifkan jalur arsitektur, kelompok fitur, atau komponen koreksi skor saat inferensi. Bobot, normalisasi, data uji, dan ambang validasi tetap sama. Hasil menunjukkan ketergantungan *checkpoint* terhadap komponen tersebut, bukan pengaruhnya jika model dilatih ulang. Penghilangan fitur turunan tidak sama dengan simulasi gangguan sensor fisik karena informasi dari sensor yang sama dapat tetap muncul pada fitur lain.
+
+Keluaran berada di `artifacts/reports/patch_fire_sweep_encoder_ablation/`: `metrics.csv` dan `summary.json` berisi metrik serta selisih terhadap *checkpoint* utuh, `windows.csv` berisi hasil per periode, dan `slices.csv` membedakan *patch* yang memiliki deteksi sebelumnya, yang tidak memiliki deteksi, dan yang tidak memiliki observasi sebelumnya. Interval persentil 95% untuk selisih AP dan F1 menggunakan *paired moving-block bootstrap* tiga periode; interval ini bersifat eksploratif karena hanya mencakup satu tahun uji.
+
+### Hasil pada data uji 2026
+
+Sebanyak 35 varian dibandingkan dengan *checkpoint* utuh pada 11.440 pasangan *patch*–periode, menggunakan ambang validasi 0,3116. Tabel berikut merangkum hasil utama.
+
+| Varian | AP | F1 | Δ F1 |
+| --- | ---: | ---: | ---: |
+| **Checkpoint utuh** | **0,8017** | **0,7440** | — |
+| Tanpa cabang temporal | 0,7859 | 0,7315 | −0,0125 |
+| Tanpa *self-attention* | 0,7925 | 0,7342 | −0,0098 |
+| Tanpa *query* per *patch* | 0,7943 | 0,7341 | −0,0099 |
+| Tanpa *feed-forward layer* temporal | 0,8013 | 0,7423 | −0,0017 |
+| Tanpa *positional embedding* | 0,8019 | 0,7431 | −0,0009 |
+| Tanpa kedua jalur CNN spasial | 0,7695 | 0,7038 | −0,0402 |
+| Tanpa fitur paparan api periode terakhir | 0,7321 | 0,6398 | −0,1042 |
+| Tanpa indikator ketersediaan data | 0,7531 | 0,5612 | −0,1828 |
+| Tanpa penyesuaian skor berdasarkan aktivitas kebakaran | 0,7954 | 0,6854 | −0,0586 |
+| Tanpa koreksi bobot kelas saat inferensi | 0,8017 | 0,6743 | −0,0697 |
+
+- **Cabang temporal** meningkatkan AP sebesar 1,58 poin persentase dan F1 sebesar 1,25 poin persentase dibandingkan varian tanpa cabang tersebut. Pada ambang yang sama, model utuh menghasilkan 99 alarm palsu lebih sedikit, tetapi melewatkan 21 kasus positif lebih banyak.
+- **Koreksi bobot kelas** menggeser skor tanpa mengubah urutannya. Karena itu, AP tetap sama, sedangkan F1 berubah pada ambang tetap.
+- **Riwayat deteksi** membedakan tingkat kesulitan. F1 model utuh mencapai 0,8566 pada *patch* dengan deteksi sebelumnya, tetapi hanya 0,5018 pada *patch* dengan observasi sebelumnya tanpa deteksi kebakaran.
+
 ## Protokol evaluasi
 
 - **Target.** Label positif menunjukkan setidaknya satu deteksi kebakaran dalam sebuah *patch* pada interval `[input_end, input_end + 16 hari)`. *Patch* tanpa deteksi diberi label negatif hanya jika label piksel diketahui pada sedikitnya 80% area *patch* yang berada di dalam wilayah studi. Label yang tidak diketahui tidak disertakan dalam evaluasi.
