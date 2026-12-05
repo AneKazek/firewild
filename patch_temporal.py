@@ -1,4 +1,4 @@
-"""Compare compact recurrent and mixer networks on ordered 16-day patch histories."""
+"""Train an sLSTM on ordered 16-day wildfire patch histories."""
 
 import argparse
 import json
@@ -14,10 +14,10 @@ from patch_single import context_builder, embedded_network, standardized, traili
 from wildfire import RAW, REPORTS, Grid, load_manifest
 
 NAME = "patch_temporal"
+ARCHITECTURE = "slstm"
 STEPS = 8
 SEQUENCE_BANDS = ("ndvi", "lst", "chirps", "soil_moisture", "vci", "tsi_heat", "evaporative_stress",
                   "water_balance", "previous_fire", "recent_fire")
-CANDIDATES = ("periodic_control", "slstm", "tsmixer", "dense_lags")
 
 
 def period_features(context):
@@ -48,11 +48,11 @@ def scalar_recurrence(x, x_gates, h_gates, torch):
     return h
 
 
-def network(torch, context_size, sequence_size, kind):
+def network(torch, context_size, sequence_size, kind=ARCHITECTURE):
+    if kind != ARCHITECTURE:
+        raise ValueError(f"Unsupported temporal architecture: {kind!r}")
     nn = torch.nn
-    context = embedded_network(torch, context_size, "periodic", None)
-    if kind == "periodic_control":
-        return context
+    context = embedded_network(torch, context_size)
     width = 32
 
     class TemporalModel(nn.Module):
@@ -60,29 +60,15 @@ def network(torch, context_size, sequence_size, kind):
             super().__init__()
             self.context = context
             self.input = nn.Linear(sequence_size, width)
-            if kind == "slstm":
-                self.x_gates = nn.Linear(width, width * 4)
-                self.h_gates = nn.Linear(width, width * 4, bias=False)
-            elif kind == "tsmixer":
-                self.time = nn.Sequential(nn.Linear(STEPS, 16), nn.SiLU(), nn.Linear(16, STEPS))
-                self.channels = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 48),
-                                              nn.SiLU(), nn.Dropout(0.15), nn.Linear(48, width))
-            else:
-                self.dense = nn.Sequential(nn.Linear(STEPS * width, 64), nn.SiLU(),
-                                           nn.Dropout(0.2), nn.Linear(64, width))
+            self.x_gates = nn.Linear(width, width * 4)
+            self.h_gates = nn.Linear(width, width * 4, bias=False)
             self.fusion = nn.Sequential(nn.LayerNorm(width), nn.Dropout(0.2), nn.Linear(width, 96))
             nn.init.normal_(self.fusion[-1].weight, std=0.005)
             nn.init.zeros_(self.fusion[-1].bias)
 
         def forward(self, values, sequence):
             x = self.input(sequence)
-            if kind == "slstm":
-                h = scalar_recurrence(x, self.x_gates, self.h_gates, torch)
-            elif kind == "tsmixer":
-                x = x + self.time(x.transpose(1, 2)).transpose(1, 2)
-                h = (x + self.channels(x))[:, -1]
-            else:
-                h = self.dense(x.flatten(1))
+            h = scalar_recurrence(x, self.x_gates, self.h_gates, torch)
             return self.context.head(self.context.encode(values) + self.fusion(h)).squeeze(1)
 
     return TemporalModel()
@@ -95,10 +81,10 @@ def predict(model, data, torch, shape):
                           for x, sequence in zip(*(t.split(1024) for t in data), strict=True)]).cpu().numpy().reshape(shape)
 
 
-def fit(kind, train, validation, y, yv, torch, device):
+def fit(train, validation, y, yv, torch, device):
     torch.manual_seed(917)
     rng = np.random.default_rng(917)
-    model = network(torch, train[0].shape[-1], train[1].shape[-1], kind).to(device)
+    model = network(torch, train[0].shape[-1], train[1].shape[-1]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, 24, eta_min=0.0001)
     known = np.flatnonzero(y.ravel() >= 0)
@@ -121,7 +107,7 @@ def fit(kind, train, validation, y, yv, torch, device):
         if ap > best_ap:
             best_ap, best_epoch, best_scores = ap, epoch, scores
             state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            print(f"{kind} epoch={epoch:02d} val AP={ap:.5f}", flush=True)
+            print(f"{ARCHITECTURE} epoch={epoch:02d} val AP={ap:.5f}", flush=True)
     return best_ap, best_epoch, best_scores, state
 
 
@@ -162,24 +148,24 @@ def main():
     train = inputs("train", raw_train)
     validation = inputs("val", context("val"))
     y, yv = datasets["train"][2], datasets["val"][2]
-    trials = {name: fit(name, train, validation, y, yv, torch, device) for name in CANDIDATES}
-    name = max(trials, key=lambda key: trials[key][0])
-    _, epoch, val_scores, state = trials[name]
+    ap, epoch, val_scores, state = fit(train, validation, y, yv, torch, device)
     threshold = f1_threshold(yv, val_scores)
-    print(f"Selected {name} epoch {epoch} threshold {threshold:.6f}", flush=True)
-    model = network(torch, train[0].shape[-1], train[1].shape[-1], name).to(device)
+    print(f"Selected {ARCHITECTURE} epoch {epoch} threshold {threshold:.6f}", flush=True)
+    model = network(torch, train[0].shape[-1], train[1].shape[-1]).to(device)
     model.load_state_dict(state)
     group, _, truth, recent = datasets["test"]
     scores = predict(model, inputs("test", context("test")), torch, truth.shape)
-    result = dict(selected=name, epoch=epoch, patch_size=PATCH, history_steps=STEPS, sequence_bands=SEQUENCE_BANDS,
-                  validation_f1_threshold=threshold, candidate_validation_ap={n: t[0] for n, t in trials.items()},
+    result = dict(selected=ARCHITECTURE, epoch=epoch, patch_size=PATCH, history_steps=STEPS,
+                  sequence_bands=SEQUENCE_BANDS, validation_f1_threshold=threshold,
+                  candidate_validation_ap={ARCHITECTURE: ap},
                   val=metrics(yv, val_scores, datasets["val"][3], threshold), test=metrics(truth, scores, recent, threshold))
     result["test"]["mean_window_ap_positive_windows"] = macro_ap(truth, scores)
     folder = export_maps(REPORTS, grid, active, group, truth, scores, threshold, args.sample, name=NAME)
     (folder / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     models = Path("artifacts/models") / NAME
     models.mkdir(parents=True, exist_ok=True)
-    torch.save(dict(state=state, architecture=name, context_size=train[0].shape[-1], sequence_size=train[1].shape[-1],
+    torch.save(dict(state=state, architecture=ARCHITECTURE, context_size=train[0].shape[-1],
+                    sequence_size=train[1].shape[-1],
                     threshold=threshold, mean=torch.from_numpy(mean), scale=torch.from_numpy(scale),
                     seq_mean=torch.from_numpy(seq_mean), seq_scale=torch.from_numpy(seq_scale)), models / "model.pt")
     print(json.dumps(result, indent=2), flush=True)

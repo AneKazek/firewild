@@ -8,6 +8,7 @@ venv/
 .env
 .env.*
 !.env.example
+/.omp/
 
 /data/raw/*
 !/data/raw/.gitkeep
@@ -15,5 +16,8 @@ venv/
 !/data/processed/.gitkeep
 /artifacts/models/*
 !/artifacts/models/.gitkeep
+!/artifacts/models/*/
+/artifacts/models/*/*
+!/artifacts/models/*/model.pt
 /artifacts/reports/*
 !/artifacts/reports/.gitkeep

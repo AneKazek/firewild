@@ -1,8 +1,4 @@
-"""Train a CNN to rank non-overlapping 32×32 wildfire patches for the next 16 days."""
-
-import argparse
-import json
-from pathlib import Path
+"""Shared 32×32 patch data, scoring, and map exports."""
 
 import matplotlib
 import numpy as np
@@ -10,8 +6,7 @@ import rasterio
 from rasterio.transform import Affine
 from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score
 
-from wildfire import (PROCESSED, RAW, REFERENCE_END, REPORTS, Grid, fit_reference, load_manifest,
-                      make_features, period_index)
+from wildfire import PROCESSED, REFERENCE_END, fit_reference, make_features, period_index
 
 PATCH = 32
 # Fixed physical ranges avoid fitting transforms on validation/test. Code 0 is reserved for NoData.
@@ -86,85 +81,6 @@ def prepare(raw, rows, grid, region, inside, active, *, start=REFERENCE_END):
     return datasets
 
 
-def make_model(nn):
-    return nn.Sequential(
-        nn.Conv2d(len(CHANNELS) - 1 + 17, 24, 3, stride=2, padding=1, bias=False),
-        nn.BatchNorm2d(24), nn.ReLU(),
-        nn.Conv2d(24, 40, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(40), nn.ReLU(),
-        nn.Conv2d(40, 64, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(64), nn.ReLU(),
-        nn.AdaptiveMaxPool2d(1), nn.Flatten(), nn.Linear(64, 1), nn.Flatten(0),
-    )
-
-
-def model_input(x, torch):
-    land = x[:, -1:]
-    classes = torch.arange(1, 18, device=x.device, dtype=x.dtype).view(1, 17, 1, 1)
-    return torch.cat((x[:, :-1].float() / 255, land == classes), dim=1)
-
-
-def score(model, x, torch, device, batch):
-    model.eval()
-    flat = x.reshape(-1, *x.shape[2:])
-    with torch.inference_mode():
-        scores = [model(model_input(torch.from_numpy(sample).to(device), torch)).sigmoid().cpu().numpy()
-                  for sample in np.array_split(flat, (len(flat) + batch - 1) // batch)]
-    return np.concatenate(scores).reshape(x.shape[:2])
-
-
-def fit_cnn(datasets, epochs, batch, torch, *, architecture=None):
-    nn = torch.nn
-
-    torch.manual_seed(917)
-    torch.set_num_threads(4)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"PyTorch {torch.__version__}; device={device}", flush=True)
-    _, x, y, _ = datasets["train"]
-    _, xv, yv, _ = datasets["val"]
-    xx = x.reshape(-1, *x.shape[2:])
-    yy = y.ravel()
-    train_ids = np.flatnonzero(yy >= 0)
-    valid = yv >= 0
-    if set(np.unique(yy[train_ids])) != {0, 1} or set(np.unique(yv[valid])) != {0, 1}:
-        raise ValueError("Both train and validation need observed positive and negative patches")
-    model = (make_model(nn) if architecture is None else architecture(nn, torch)).to(device)
-    weight = np.sqrt((yy == 0).sum() / (yy == 1).sum())
-    objective = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(weight, device=device, dtype=torch.float32))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
-    rng = np.random.default_rng(917)
-    best_ap, best_epoch = -1, 0
-    best_weights = None
-    for epoch in range(1, epochs + 1):
-        model.train()
-        order = rng.permutation(train_ids)
-        for start in range(0, len(order), batch):
-            ids = order[start:start + batch]
-            sample = torch.from_numpy(xx[ids]).to(device)
-            if architecture is not None:
-                axis = (-1, -2)[rng.integers(2)]
-                if rng.random() < 0.5:
-                    sample = sample.flip((axis,))
-            inputs = model_input(sample, torch)
-            target = torch.from_numpy(yy[ids]).to(device=device, dtype=torch.float32)
-            optimizer.zero_grad(set_to_none=True)
-            objective(model(inputs), target).backward()
-            optimizer.step()
-        ap = average_precision_score(yv[valid], score(model, xv, torch, device, batch)[valid])
-        print(f"epoch {epoch:02d}  val AP={ap:.5f}", flush=True)
-        if ap > best_ap:
-            best_ap, best_epoch = ap, epoch
-            best_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    model.load_state_dict(best_weights)
-    return model, best_epoch, device
-
-
-def train(datasets, epochs, batch, models, torch):
-    model, best_epoch, device = fit_cnn(datasets, epochs, batch, torch)
-    models.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), models / "patch_cnn.pt")
-    return {split: score(model, datasets[split][1], torch, device, batch)
-            for split in ("val", "test")}, best_epoch
-
-
 def metrics(y, scores, baseline, threshold):
     valid = y >= 0
     y, scores, baseline = y[valid], scores[valid], baseline[valid]
@@ -235,41 +151,3 @@ def f1_threshold(y, scores):
     p, r, thresholds = precision_recall_curve(y[known], scores[known])
     f1 = 2 * p[:-1] * r[:-1] / (p[:-1] + r[:-1]).clip(min=1e-8)
     return float(thresholds[f1.argmax()])
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--sample", default="20260728", help="Test input start as YYYYMMDD for the example PNG")
-    args = parser.parse_args()
-    if min(args.epochs, args.batch_size) < 1:
-        parser.error("Epochs and batch size must be positive")
-    import torch
-
-    device_name = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
-    print(f"Preparing patches for {device_name}", flush=True)
-    raw = RAW
-    rows = load_manifest(raw)
-    if args.sample not in set(rows.loc[rows.split == "test", "date"]):
-        parser.error("Example date must be a test window input start in the dataset")
-    grid = Grid.from_image(raw / rows.image.iloc[0])
-    region = grid.region(raw)
-    inside = tiles(region)
-    active = inside.any(axis=(-2, -1))
-    datasets = prepare(raw, rows, grid, region, inside[active], active)
-    risks, epoch = train(datasets, args.epochs, args.batch_size, Path("artifacts/models"), torch)
-    y = datasets["val"][2]
-    threshold = f1_threshold(y, risks["val"])
-    summary = dict(patch_size=PATCH, channels=CHANNELS, best_epoch=epoch, validation_f1_threshold=threshold)
-    for split in ("val", "test"):
-        _, _, y, baseline = datasets[split]
-        summary[split] = metrics(y, risks[split], baseline, threshold)
-    group, _, truth, _ = datasets["test"]
-    folder = export_maps(REPORTS, grid, active, group, truth, risks["test"], threshold, args.sample)
-    (folder / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2), flush=True)
-
-
-if __name__ == "__main__":
-    main()

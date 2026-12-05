@@ -1,55 +1,23 @@
-"""Compare patch CNNs, a spatial-feature booster, and blends using validation only."""
+"""Train logistic regression and LightGBM on the shared 32×32 wildfire patch benchmark."""
 
 import argparse
 import json
 from pathlib import Path
 
+import joblib
 import lightgbm as lgb
 import numpy as np
 from scipy.ndimage import convolve, maximum_filter
-from scipy.special import expit, logit
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-from patch_cnn import (CHANNELS, PATCH, export_maps, f1_threshold, fit_cnn, metrics, patch_labels,
-                       prepare, score, tiles)
+from patch_cnn import CHANNELS, PATCH, export_maps, f1_threshold, metrics, patch_labels, prepare, tiles
 from wildfire import RAW, REFERENCE_END, REPORTS, Grid, load_manifest, slot
 
-NAME = "patch_experiment"
-CNN_NAMES = ("cnn", "multiscale_cnn")
-CANDIDATES = {
-    "cnn": {"cnn": 1},
-    "multiscale_cnn": {"multiscale_cnn": 1},
-    "spatial_boost": {"spatial_boost": 1},
-    "cnn_context_blend": {"cnn": 0.5, "spatial_boost": 0.5},
-    "multiscale_context_blend": {"multiscale_cnn": 0.5, "spatial_boost": 0.5},
-    "all_blend": {"cnn": 0.25, "multiscale_cnn": 0.25, "spatial_boost": 0.5},
-}
-
-
-def multiscale_cnn(nn, torch):
-    def conv(source, dest, stride=1):
-        return nn.Sequential(nn.Conv2d(source, dest, 3, stride=stride, padding=1, bias=False),
-                             nn.BatchNorm2d(dest), nn.SiLU())
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.stem = conv(len(CHANNELS) + 16, 24, 2)
-            self.local = conv(24, 24)
-            self.middle = nn.Sequential(conv(24, 40, 2), conv(40, 40))
-            self.deep = conv(40, 64, 2)
-            self.head = nn.Sequential(nn.Linear(2 * (24 + 40 + 64), 64), nn.LayerNorm(64),
-                                      nn.SiLU(), nn.Dropout(0.15), nn.Linear(64, 1))
-
-        def forward(self, x):
-            a = self.stem(x)
-            a = a + self.local(a)
-            b = self.middle(a)
-            c = self.deep(b)
-            summaries = [p for t in (a, b, c) for p in (t.mean(dim=(2, 3)), t.amax(dim=(2, 3)))]
-            return self.head(torch.cat(summaries, dim=1)).squeeze(1)
-
-    return Model()
+MODELS = ("logistic", "lightgbm")
 
 
 def historical_rates(raw, grid, rows, inside, active):
@@ -116,10 +84,8 @@ def predict_booster(model, x):
     return model.predict(x.reshape(-1, x.shape[-1]), num_threads=6).reshape(x.shape[:2])
 
 
-def blend(predictions, weights):
-    if len(weights) == 1:
-        return predictions[next(iter(weights))]
-    return expit(sum(w * logit(np.clip(predictions[name], 1e-6, 1 - 1e-6)) for name, w in weights.items()))
+def predict_logistic(model, x):
+    return model.predict_proba(x.reshape(-1, x.shape[-1]))[:, 1].reshape(x.shape[:2])
 
 
 def macro_ap(y, scores):
@@ -133,9 +99,9 @@ def macro_ap(y, scores):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=MODELS, help="Train only this model (default: both)")
     parser.add_argument("--sample", default="20260728", help="Test input start date for the example PNG")
     args = parser.parse_args()
-    import torch
 
     rows = load_manifest(RAW)
     if args.sample not in set(rows.loc[rows.split == "test", "date"]):
@@ -144,54 +110,51 @@ def main():
     region = grid.region(RAW)
     inside = tiles(region)
     active = inside.any(axis=(-2, -1))
-    datasets = prepare(RAW, rows, grid, region, inside[active], active)
-    y, yv = datasets["train"][2], datasets["val"][2]
-    history = historical_rates(RAW, grid, rows, inside[active], active)
-    features = {s: spatial_features(datasets[s], active, history) for s in ("train", "val")}
-    booster = fit_booster(features["train"], y, features["val"], yv)
-    print(f"spatial_boost selected iteration {booster.best_iteration}", flush=True)
-    validation = {"spatial_boost": predict_booster(booster, features["val"])}
-    del features
-    cnns, epochs = {}, {}
-    for name, n_epochs, architecture in zip(CNN_NAMES, (12, 20), (None, multiscale_cnn), strict=True):
-        print(f"Fitting {name}", flush=True)
-        model, epoch, device = fit_cnn(datasets, n_epochs, 128, torch, architecture=architecture)
-        cnns[name], epochs[name] = model, epoch
-        validation[name] = score(model, datasets["val"][1], torch, device, 128)
-    valid = yv >= 0
-    ap = {name: float(average_precision_score(yv[valid], blend(validation, w)[valid]))
-          for name, w in CANDIDATES.items()}
-    selected = max(ap, key=ap.get)
-    weights = CANDIDATES[selected]
-    val_scores = blend(validation, weights)
-    threshold = f1_threshold(yv, val_scores)
-    print(f"Validation AP: {ap}; selected {selected}; threshold {threshold:.5f}", flush=True)
+    inside = inside[active]
+    datasets = prepare(RAW, rows, grid, region, inside, active)
+    y = datasets["train"][2]
+    yv, val_baseline = datasets["val"][2:]
+    group = datasets["test"][0]
+    test_y, baseline = datasets["test"][2:]
+    history = historical_rates(RAW, grid, rows, inside, active)
+    features = {}
+    for split in ("train", "val", "test"):
+        features[split] = spatial_features(datasets.pop(split), active, history)
 
-    group, test_x, test_y, baseline = datasets["test"]
-    test = {n: score(cnns[n], test_x, torch, device, 128) for n in weights if n in cnns}
-    if "spatial_boost" in weights:
-        test["spatial_boost"] = predict_booster(booster, spatial_features(datasets["test"], active, history))
-    test_scores = blend(test, weights)
-    val_metrics = metrics(yv, val_scores, datasets["val"][3], threshold)
-    test_metrics = metrics(test_y, test_scores, baseline, threshold)
-    val_metrics["mean_window_ap_positive_windows"] = macro_ap(yv, val_scores)
-    test_metrics["mean_window_ap_positive_windows"] = macro_ap(test_y, test_scores)
-    summary = dict(selected=selected, blend_weights=weights, validation_candidate_ap=ap, cnn_epochs=epochs,
-                   booster_iteration=booster.best_iteration, validation_f1_threshold=threshold,
-                   patch_size=PATCH, val=val_metrics, test=test_metrics)
-    folder = export_maps(REPORTS, grid, active, group, test_y, test_scores, threshold, args.sample, name=NAME)
-    (folder / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
-    models = Path("artifacts/models") / NAME
-    models.mkdir(parents=True, exist_ok=True)
-    for n in weights:
-        if n in cnns:
-            torch.save(cnns[n].state_dict(), models / f"{n}.pt")
+    for name in (args.model,) if args.model else MODELS:
+        print(f"Fitting {name}", flush=True)
+        output = f"patch_{name}"
+        models = Path("artifacts/models") / output
+        models.mkdir(parents=True, exist_ok=True)
+        summary = dict(model=name, patch_size=PATCH)
+        if name == "logistic":
+            model = make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
+                                  LogisticRegression(max_iter=1000))
+            use = y >= 0
+            model.fit(features["train"][use], y[use])
+            joblib.dump(model, models / "model.joblib")
+            predict = predict_logistic
         else:
-            booster.save_model(models / f"{n}.txt")
-            np.savez(models / "historical_rates.npz", annual=history[0], seasonal=history[1])
-    (models / "selection.json").write_text(json.dumps(dict(selected=selected, weights=weights,
-                                                          threshold=threshold), indent=2) + "\n")
-    print(json.dumps(summary, indent=2), flush=True)
+            model = fit_booster(features["train"], y, features["val"], yv)
+            model.save_model(models / "model.txt")
+            summary["booster_iteration"] = model.best_iteration
+            predict = predict_booster
+
+        val_scores = predict(model, features["val"])
+        threshold = f1_threshold(yv, val_scores)
+        test_scores = predict(model, features["test"])
+        summary["validation_f1_threshold"] = threshold
+        for split, truth, scores, prior in (("val", yv, val_scores, val_baseline),
+                                            ("test", test_y, test_scores, baseline)):
+            result = metrics(truth, scores, prior, threshold)
+            result["mean_window_ap_positive_windows"] = macro_ap(truth, scores)
+            summary[split] = result
+        folder = export_maps(REPORTS, grid, active, group, test_y, test_scores, threshold, args.sample,
+                             name=output)
+        (folder / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
+        np.savez(models / "historical_rates.npz", annual=history[0], seasonal=history[1])
+        (models / "threshold.json").write_text(json.dumps(dict(threshold=threshold), indent=2) + "\n")
+        print(json.dumps(summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":
