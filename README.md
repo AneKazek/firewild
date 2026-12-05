@@ -17,33 +17,7 @@ hf download anekazek/kalimantan-wildfire --type dataset \
 
 ## Arsitektur Patch Fire Sweep Encoder
 
-```mermaid
-flowchart TD
-    A["GeoTIFF observasi dan riwayat deteksi yang sudah tersedia"]
-    A --> B["Grid Kalimantan: patch 32 × 32 tanpa tumpang tindih"]
-    B --> C["Ringkasan raster, iklim, tutupan lahan, dan riwayat deteksi kebakaran"]
-    C --> D["Normalisasi berdasarkan data latih<br/>119 fitur + 119 indikator ketersediaan"]
-    D --> E["MLP fitur lengkap<br/>238 → 64 → 32"]
-    D --> F["Empat lag paparan api<br/>12 nilai + 12 indikator per lag"]
-    F --> G["Proyeksi menjadi 4 token × 24 dimensi"]
-    E --> H["Proyeksi token ringkasan<br/>32 → 24"]
-    G --> T["5 token + positional embedding<br/>1 Transformer block dengan 4 attention heads"]
-    H --> T
-    T --> U["Ambil token ringkasan<br/>Proyeksi 24 → 32"]
-    U --> R(("⊕"))
-    E -->|residual| R
-    R --> I["Proyeksi ke grid patch<br/>32 kanal fitur + 1 land mask"]
-    I --> J["Jalur langsung: 32 kanal fitur"]
-    I --> K["Jalur lokal: dua convolution layers 3 × 3"]
-    I --> L["Konteks spasial: convolution dengan stride 2<br/>→ dilated convolution dengan dilation 2 → bilinear upsampling"]
-    J --> M["Concatenation: 96 kanal"]
-    K --> M
-    L --> M
-    M --> N["Convolutional head 1 × 1<br/>96 → 32 → 1 logit per patch daratan"]
-    N --> O["Koreksi log-odds berdasarkan bobot kelas<br/>dan aktivitas kebakaran yang teramati → sigmoid"]
-    O --> P["Peta skor risiko untuk 16 hari setelah akhir observasi"]
-    P --> S["Peta alarm biner<br/>Ambang validasi pada checkpoint: 0,3116"]
-```
+<img src="docs/diagram-architecture-patchfire.svg" alt="Diagram arsitektur Patch Fire Sweep Encoder">
 
 Setiap sel keluaran mewakili satu *patch* pada raster sumber, bukan satu piksel. Implementasi *encoder* terdapat di [`patch_fire_sweep.py`](patch_fire_sweep.py), sedangkan cabang CNN terdapat di [`patch_fire_field.py`](patch_fire_field.py).
 
